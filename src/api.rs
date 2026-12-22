@@ -33,6 +33,7 @@
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use crate::app::AppState;
 use crate::db::{Domain, Inbound, Mailbox, MailboxError, Message, Outbound, Record, RecordType};
@@ -1417,10 +1418,13 @@ pub async fn send_email(req: &mut Request, depot: &mut Depot, res: &mut Response
      }
 
      // The envelope sender must be a provisioned mailbox because
-     // `Outbound.sender_id` is a non-nullable foreign key.
+     // `Outbound.sender_id` is a non-nullable foreign key. Normalize exactly like
+     // `create_mailbox` does (trim + lowercase) so a sender stored as
+     // `alice@example.com` matches a `from` of `Alice@Example.com`; otherwise the
+     // FK lookup misses and a valid sender gets a spurious 409.
     let state = depot.get_typed_mut::<AppState>().expect("AppState not found");
     let mut db = state.db.clone();
-    let sender = body.from.to_string();
+    let sender = body.from.trim().to_lowercase();
     if Mailbox::get_by_id(&mut db, &sender).await.is_err() {
         res.status_code(StatusCode::CONFLICT);
         res.render(Json(ApiProblem::conflict(
@@ -1450,7 +1454,7 @@ pub async fn send_email(req: &mut Request, depot: &mut Depot, res: &mut Response
      // The first recipient persists the `Message` and enqueues its job; the rest
      // reuse that `message_id` via the forward path (no duplicate `Message` row).
     let (message_id, first_outbound) =
-        match enqueue_outbound(&mut db, &sender, &recipients[0], message).await {
+        match enqueue_outbound(&mut db, &sender, &recipients[0], message, &body.bcc).await {
             Ok(pair) => pair,
             Err(e) => {
                 res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1571,6 +1575,12 @@ pub struct MessageDTO {
     pub cc: Vec<String>,
     #[serde(default)]
     pub bcc: Vec<String>,
+    /// The full message (headers + body) as base64-encoded raw MIME. Populated
+    /// only by the single-message endpoint (`GET /messages/{id}`); omitted
+    /// (`None`) in list responses to keep them lean. This is the message
+    /// *content* — `MessageDTO` otherwise carries metadata only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_base64: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1588,6 +1598,7 @@ impl From<&Message> for MessageDTO {
             to: message.to.clone(),
             cc: message.cc.clone(),
             bcc: message.bcc.clone(),
+            raw_base64: None,
             created_at: message.created_at.to_string(),
             updated_at: message.updated_at.to_string(),
         }
@@ -1607,6 +1618,7 @@ impl From<Message> for MessageDTO {
             to: message.to,
             cc: message.cc,
             bcc: message.bcc,
+            raw_base64: None,
             created_at: message.created_at.to_string(),
             updated_at: message.updated_at.to_string(),
         }
@@ -1756,8 +1768,13 @@ pub async fn get_message(req: &mut Request, depot: &mut Depot, res: &mut Respons
             return;
           }
       };
+    // Include the full raw MIME (base64) so callers can retrieve the message
+    // *body*, not just metadata. This is the only place `raw_base64` is set;
+    // list responses leave it `None` (omitted from the JSON).
+    let mut dto = MessageDTO::from(&message);
+    dto.raw_base64 = Some(STANDARD.encode(&message.raw));
     res.status_code(StatusCode::OK);
-    res.render(Json(ApiResponse::ok(MessageDTO::from(&message))));
+    res.render(Json(ApiResponse::ok(dto)));
 }
 
 #[endpoint(
@@ -2511,6 +2528,29 @@ mod tests {
         assert_eq!(res.status_code, Some(StatusCode::CONFLICT));
       }
 
+    #[tokio::test]
+    async fn send_email_normalizes_sender_case() {
+        let service = api_service().await;
+        // Provision the mailbox in its normalized (lowercase) form...
+        provision_sender(&service, "alice@example.com").await;
+        // ...then send with a mixed-case `from`: it must match the provisioned
+        // mailbox rather than 409-ing as "not provisioned". Regression guard for
+        // the trim+lowercase normalization in `send_email`.
+        let res = TestClient::post("http://localhost/mail")
+            .json(&serde_json::json!({
+                "from": "Alice@Example.COM",
+                "to": ["bob@ext.com"],
+                "body": "x"
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(
+            res.status_code,
+            Some(StatusCode::OK),
+            "mixed-case sender matches the provisioned mailbox"
+        );
+    }
+
       #[tokio::test]
     async fn send_email_rejects_missing_recipients() {
         let service = api_service().await;
@@ -2605,6 +2645,63 @@ mod tests {
              TestClient::get(&format!("http://localhost/messages/{message_id}")).send(&service).await;
         assert_eq!(res.status_code, Some(StatusCode::NOT_FOUND));
        }
+
+    #[tokio::test]
+    async fn get_message_returns_decodable_raw_body() {
+        let service = api_service().await;
+        provision_sender(&service, "sender@example.com").await;
+        let mut res = TestClient::post("http://localhost/mail")
+            .json(&serde_json::json!({
+                "from": "sender@example.com",
+                "to": ["bob@ext.com"],
+                "subject": "Body test",
+                "body": "unique-body-marker-12345"
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        let result: ApiResponse<SendResult> = res.take_json().await.expect("json body");
+        let message_id = result.data.message_id;
+
+        // A single-message fetch must carry the full raw MIME (base64) so the
+        // caller can retrieve the body — not just metadata.
+        let mut res = TestClient::get(&format!("http://localhost/messages/{message_id}")).send(&service).await;
+        let msg: ApiResponse<MessageDTO> = res.take_json().await.expect("json body");
+        let raw_b64 = msg.data.raw_base64.expect("raw_base64 present on single-message fetch");
+        let raw = String::from_utf8(STANDARD.decode(raw_b64).expect("valid base64")).expect("utf-8 MIME");
+        assert!(raw.contains("unique-body-marker-12345"), "raw MIME contains the body");
+        assert!(raw.contains("Body test"), "raw MIME contains the subject");
+    }
+
+    #[tokio::test]
+    async fn send_email_records_bcc_metadata_without_leaking_it() {
+        let service = api_service().await;
+        provision_sender(&service, "sender@example.com").await;
+        let mut res = TestClient::post("http://localhost/mail")
+            .json(&serde_json::json!({
+                "from": "sender@example.com",
+                "to": ["bob@ext.com"],
+                "bcc": ["hidden@ext.com"],
+                "subject": "Bcc test",
+                "body": "secret"
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        let result: ApiResponse<SendResult> = res.take_json().await.expect("json body");
+        let message_id = result.data.message_id;
+
+        let mut res = TestClient::get(&format!("http://localhost/messages/{message_id}")).send(&service).await;
+        let msg: ApiResponse<MessageDTO> = res.take_json().await.expect("json body");
+        // Bcc is recorded as metadata for the sender's own sent-mail view...
+        assert_eq!(msg.data.bcc, vec!["hidden@ext.com".to_string()], "bcc recorded as metadata");
+        // ...but the wire message must NOT contain the Bcc header or recipient
+        // (lettre strips it so BCCs are never leaked to the other recipients).
+        let raw_b64 = msg.data.raw_base64.expect("raw_base64 present");
+        let raw = String::from_utf8(STANDARD.decode(raw_b64).expect("valid base64")).expect("utf-8 MIME");
+        assert!(!raw.to_ascii_lowercase().contains("bcc:"), "Bcc header must not leak into the wire message");
+        assert!(!raw.contains("hidden@ext.com"), "Bcc recipient must not leak into the wire message");
+    }
 
          // --- Service control -------------------------------------------------
         /// like [`api_service`], but also injects a test `ServiceManager` that

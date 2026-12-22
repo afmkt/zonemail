@@ -3,57 +3,92 @@ use zonemail::config::Config;
 use zonemail::runtime::Daemon;
 use zonemail::send::{OutboundWorkerConfig, run_outbound_worker};
 
+/// Resolve once a graceful-shutdown signal arrives: SIGINT (Ctrl-C) on every
+/// platform, plus SIGTERM on Unix — the signal `docker stop` / `systemctl stop`
+/// send. Handling SIGTERM lets a container stop shut the listeners down cleanly
+/// instead of being hard-killed mid-session.
+async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(e) => {
+                // SIGTERM handler unavailable; degrade to Ctrl-C only.
+                tracing::warn!("could not install SIGTERM handler ({e}); using Ctrl-C only");
+                let _ = ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_c.await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-      // 1. Initialize Tracing subscriber for logging
+    // 1. Initialize Tracing subscriber for logging
     tracing_subscriber::fmt::init();
     info!("Starting Zonemail daemon...");
 
-       // 2. Load configuration (defaults + zonemail.toml + Env overrides)
+    // 2. Load configuration (defaults + zonemail.toml + Env overrides)
     let cfg = Config::load()?;
     info!("Configuration loaded successfully. Database URL: {}", cfg.database_url);
 
-       // 3. Build the control plane: database init + seed, and the service manager.
-       //    No listener binds yet.
+    // 3. Build the control plane: database init + seed, and the service manager.
+    //    No listener binds yet.
     let boot_mode = cfg.resolved_mode();
-      // 5' Capture the outbound transport posture (TLS + optional relay) before
-      //`cfg` is moved into `Daemon::build`, so the delivery worker reflects it.
+    // Capture the outbound transport posture (TLS + optional relay) before `cfg`
+    // is moved into `Daemon::build`, so the delivery worker reflects it.
     let outbound_transport = cfg.outbound.clone();
     let daemon = Daemon::build(cfg).await?;
     info!("Database initialized and seeded successfully.");
 
-       // 4. Bring up the controllable listeners named by the boot mode. The API,
-       //    inbound SMTP, and DNS are all services here; the mode decides which
-       //    come up (`full` = all three, the historical default).
+    // 4. Bring up the controllable listeners named by the boot mode. The API,
+    //    inbound SMTP, and DNS are all services here; the mode decides which
+    //    come up (`full` = all three, the historical default).
     info!("Booting services for mode {:?}", boot_mode);
     daemon.boot(boot_mode);
 
-       // 5. The outbound delivery worker is *not* a service — it is a fire-and-forget
-       //    poll loop that the runtime drives on its own, so it is composed here
-       //    alongside the control plane rather than owned by it. It drains the
-       //    in-database queue on a timer and runs until cancelled. A separate
-       //    `AbortHandle` lets the shutdown path cancel it without moving the
-       //    `JoinHandle` that the select awaits.
+    // 5. The outbound delivery worker is *not* a controllable service — it drains
+    //    the in-database queue on a timer. It runs under a lightweight supervisor
+    //    so that a panic or unexpected exit no longer takes the whole daemon down:
+    //    the API, SMTP, and DNS listeners stay up and the worker is restarted after
+    //    a short pause. Each attempt runs as its own task and is awaited via its
+    //    `JoinHandle`, so a panic is captured here as `Err` rather than unwinding
+    //    (and killing) the supervisor loop itself.
     let db = daemon.app().db.clone();
     let outbound = tokio::spawn(async move {
-        run_outbound_worker(db, OutboundWorkerConfig {
-            transport: outbound_transport,
-            ..Default::default()
-               }).await;
-      });
-    let outbound_abort = outbound.abort_handle();
+        loop {
+            let outcome = tokio::spawn(run_outbound_worker(
+                db.clone(),
+                OutboundWorkerConfig {
+                    transport: outbound_transport.clone(),
+                    ..Default::default()
+                },
+            ))
+            .await;
+            if let Err(e) = outcome {
+                error!("Outbound delivery worker stopped unexpectedly; restarting in 5s: {e}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
 
-       // 6. Run everything together: the outbound worker stopping on its own is
-       //    reported, while a shutdown signal tears down the services and cancels
-       //    the outbound worker.
-    tokio::select! {
-          _ = outbound => error!("Outbound delivery worker stopped unexpectedly"),
-         _ = tokio::signal::ctrl_c() => {
-             info!("Received shutdown signal, shutting down gracefully.");
-            daemon.shutdown();
-            outbound_abort.abort();
-           }
-       }
+    // 6. Block until a shutdown signal, then bring the listeners down and stop the
+    //    supervised worker. The worker's own exit no longer ends the process (it is
+    //    restarted above), so this waits purely on the signal.
+    shutdown_signal().await;
+    info!("Received shutdown signal, shutting down gracefully.");
+    daemon.shutdown();
+    outbound.abort();
 
     Ok(())
 }

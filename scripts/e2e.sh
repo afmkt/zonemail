@@ -138,16 +138,17 @@ fi
 # ── 2. DNS resolution ─────────────────────────────────────────────────────────
 say "DNS: confirm the local nameserver answers"
 if have dig; then
-          # There is no API to store DNS records, so this can only prove the
-          # nameserver is *reachable*: an empty answer (no record provisioned) is a
-          # healthy response, not a failure. Only a connection error is fatal.
+          # This smoke test only proves the nameserver is *reachable*: it does not
+          # provision a record, so an empty answer is healthy, not a failure. Only
+          # a connection error is fatal. (Seed one via `POST /records` if you want
+          # a full resolve check here.)
      MX_OUT="$(dig @"$HOST" -p "$DNS_PORT" zonemail.net MX +short 2>&1)"
      if echo "$MX_OUT" | grep -qiE 'connection refused|could not|timed out|connect:'; then
           fail "nameserver on $DNS_PORT refused the connection: $MX_OUT"
      elif [[ -n "$MX_OUT" ]]; then
           ok "dig MX zonemail.net -> $MX_OUT"
      else
-          ok "nameserver on $DNS_PORT reachable (no MX record provisioned yet — none can be created via the public API)"
+          ok "nameserver on $DNS_PORT reachable (no MX record provisioned for this smoke test)"
      fi
 else
      skip "dig not found — skipping DNS resolution checks"

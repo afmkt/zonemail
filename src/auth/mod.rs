@@ -432,14 +432,20 @@ fn build_key_material(
 /// Resolve the symmetric secret bytes from `secret_env` → `secret_b64` → `secret`.
 /// The first non-empty wins; `secret_b64` is base64-decoded.
 fn resolve_secret_bytes(keys: &crate::config::KeyConfig) -> Result<Vec<u8>, AuthBuildError> {
-     // `secret_env` may be an environment variable name or an inline value.
-    if let Some(env) = &keys.secret_env {
-        let raw = std::env::var(env).unwrap_or_else(|_| env.clone());
-        let v = raw.trim();
-        if !v.is_empty() {
-            return Ok(v.as_bytes().to_vec());
-              }
-          }
+     // `secret_env` names an environment variable holding the secret (the
+     // documented contract). Resolve it only when that variable is set and
+     // non-empty; otherwise fall through to the next source. Deliberately do
+     // NOT fall back to using the variable's *name* as the secret — that would
+     // silently turn a typo'd env name into a weak, guessable HMAC key.
+    let from_env = keys
+        .secret_env
+        .as_deref()
+        .and_then(|env| std::env::var(env).ok())
+        .map(|raw| raw.trim().to_string())
+        .filter(|v| !v.is_empty());
+    if let Some(secret) = from_env {
+        return Ok(secret.into_bytes());
+    }
 
         // `secret_b64` is decoded from base64 (standard, then URL-safe).
     if let Some(b64) = &keys.secret_b64 {
@@ -587,6 +593,33 @@ mod tests {
                          .expect("disabled auth must build without any secret");
             assert!(!svc.is_enabled());
      }
+
+        #[test]
+        fn secret_env_resolves_from_environment() {
+            // SAFETY: the test owns this uniquely-named variable for its duration.
+            unsafe { std::env::set_var("ZONEMAIL_TEST_SECRET_ENV_OK", "from-env") };
+            let mut cfg = AuthConfig::default();
+            cfg.enabled = true;
+            cfg.keys.kind = KeysKind::Secret;
+            cfg.keys.secret_env = Some("ZONEMAIL_TEST_SECRET_ENV_OK".to_string());
+            let res = AuthService::build(&cfg);
+            unsafe { std::env::remove_var("ZONEMAIL_TEST_SECRET_ENV_OK") };
+            assert!(res.is_ok(), "a set secret_env variable must resolve");
+        }
+
+        #[test]
+        fn secret_env_missing_var_is_not_used_as_secret() {
+            // Regression: a `secret_env` whose variable is unset must NOT silently
+            // fall back to using the variable's *name* as the HMAC secret (a weak,
+            // guessable key). With no other secret source configured it must fail.
+            unsafe { std::env::remove_var("ZONEMAIL_TEST_SECRET_ENV_ABSENT") };
+            let mut cfg = AuthConfig::default();
+            cfg.enabled = true;
+            cfg.keys.kind = KeysKind::Secret;
+            cfg.keys.secret_env = Some("ZONEMAIL_TEST_SECRET_ENV_ABSENT".to_string());
+            let res = AuthService::build(&cfg);
+            assert!(res.is_err(), "an unset secret_env variable must not become the secret");
+        }
 
         #[tokio::test]
      async fn wrong_alg_is_rejected() {

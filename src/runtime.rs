@@ -47,6 +47,13 @@ impl Daemon {
      /// services individually via [`service_manager`](Self::service_manager))
      /// to bring listeners up.
     pub async fn build(cfg: Config) -> Result<Self, Box<dyn std::error::Error>> {
+        // Validate the listener addresses up front so a malformed `host` (or
+        // port) surfaces as a clean startup error here, rather than a panic
+        // inside `ServiceManager::new` — whose `expect`s document this check.
+        cfg.api_addr().map_err(|e| format!("invalid API listener address: {e}"))?;
+        cfg.smtp_addr().map_err(|e| format!("invalid SMTP listener address: {e}"))?;
+        cfg.dns_addr().map_err(|e| format!("invalid DNS listener address: {e}"))?;
+
         let app = Arc::new(AppState::init(&cfg).await?);
          // Load the optional SMTP TLS identity up front so a misconfiguration
         // (a missing or undecodable cert file, or the not-yet-implemented ACME

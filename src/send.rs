@@ -93,12 +93,19 @@ pub struct OutboundWorkerConfig {
     pub base_backoff: std::time::Duration,
     /// Upper bound on the retry backoff.
     pub max_backoff: std::time::Duration,
-           /// Port dialed on a recipient MX host (default 25; override for a relay/sink).
       /// Outbound transport + security posture: TLS posture, an optional fixed
       /// submission relay, and credentials. The default is clear-text,
       /// unauthenticated MX-to-MX on `:25` — the historical behaviour.
       pub transport: OutboundTransport,
+      /// Port dialed on a recipient MX host (default 25; override for a relay/sink).
       pub submission_port: u16,
+      /// How long a job may stay `InProgress` before another worker may reclaim
+      /// it as crash-orphaned. A claim younger than this lease is assumed to be
+      /// in flight on a live worker and is left alone, so two workers sharing one
+      /// database never double-send the same message. Should comfortably exceed
+      /// the worst-case duration of a single delivery attempt (MX lookups plus
+      /// the SMTP handoff); default 5 minutes.
+      pub reclaim_lease: std::time::Duration,
 }
 
 impl OutboundWorkerConfig {
@@ -122,6 +129,7 @@ impl Default for OutboundWorkerConfig {
             max_backoff: std::time::Duration::from_secs(3_600),
                 transport: OutboundTransport::default(),
             submission_port: SUBMISSION_PORT,
+            reclaim_lease: std::time::Duration::from_secs(300),
         }
     }
 }
@@ -136,11 +144,18 @@ impl Default for OutboundWorkerConfig {
 ///
 /// `sender` must be a provisioned mailbox because `Outbound.sender_id` is a
 /// non-nullable foreign key.
+///
+/// `bcc` carries the blind-carbon-copy recipients as *metadata only*. `lettre`
+/// strips the `Bcc` header from the wire message so BCCs are never leaked to
+/// the other recipients, so they cannot be recovered by parsing `raw`; recording
+/// what the caller passed preserves them for the sender's own sent-mail view
+/// without putting them on the wire.
 pub async fn enqueue_outbound(
     db: &mut toasty::Db,
     sender: &str,
     recipient: &str,
     message: LettreMessage,
+    bcc: &[String],
 ) -> Result<(u64, u64), Box<dyn std::error::Error + Send + Sync>> {
     // 1. Envelope sender (MAIL FROM) and the lossless raw bytes that will be
     // transmitted later, exactly as built.
@@ -171,10 +186,10 @@ pub async fn enqueue_outbound(
         .as_ref()
         .and_then(|e| e.cc())
         .map_or_else(Vec::new, addrs_to_strings);
-    let bcc = parsed
-        .as_ref()
-        .and_then(|e| e.bcc())
-        .map_or_else(Vec::new, addrs_to_strings);
+    // Bcc is caller-supplied metadata: `lettre` strips the `Bcc` header from the
+    // wire message (so BCCs are not leaked to other recipients), so it cannot be
+    // recovered by parsing `raw`. Record what the caller passed instead.
+    let bcc = bcc.to_vec();
 
     // 3. Store the shared message content exactly once.
     let created = toasty::create! {
@@ -274,16 +289,23 @@ pub async fn run_outbound_worker(mut db: toasty::Db, config: OutboundWorkerConfi
     loop {
         // The first `interval` tick fires immediately; later ticks pace the loop.
         ticker.tick().await;
-        reclaim_in_progress(&mut db).await;
+        reclaim_in_progress(&mut db, config.reclaim_lease).await;
         if let Err(e) = drain_once(&mut db, &config).await {
             warn!("Outbound worker tick failed (will retry next tick): {e}");
         }
     }
 }
 
-// Reset any job left mid-flight by a previous cycle (e.g. a crash or a delivery
-// that failed before reaching a terminal state) back to `Queued` so it is retried.
-async fn reclaim_in_progress(db: &mut toasty::Db) {
+// Reset any job left mid-flight by a previous cycle (e.g. a crash) back to
+// `Queued` so it is retried.
+//
+// A claim is only reclaimed once it is *older than `lease`*. `updated_at` is
+// refreshed by the claim flip (toasty's `#[auto]` on `updated_at` expands to
+// `#[update(now())]`, applied on every update), so it doubles as the claim
+// timestamp. A job claimed within the lease is still being delivered by a live
+// worker; requeuing it now would let a second worker pick it up and double-send.
+// Only genuinely stale (crash-orphaned) claims are recovered.
+async fn reclaim_in_progress(db: &mut toasty::Db, lease: std::time::Duration) {
     let status = OutboundStatus::InProgress;
     let rows = match toasty::query!(Outbound filter .status == #status).exec(db).await {
         Ok(rows) => rows,
@@ -292,8 +314,14 @@ async fn reclaim_in_progress(db: &mut toasty::Db) {
             return;
         }
     };
+    let now = Timestamp::now();
     for mut job in rows {
         let id = job.id;
+        let claimed_age_secs = now.as_second().saturating_sub(job.updated_at.as_second());
+        if claimed_age_secs < lease.as_secs() as i64 {
+            // Claimed recently: a live worker is still on it. Leave it in flight.
+            continue;
+        }
         if let Err(e) = toasty::update! {
             job {
                 status: OutboundStatus::Queued,
@@ -306,7 +334,10 @@ async fn reclaim_in_progress(db: &mut toasty::Db) {
         {
             warn!("Failed to recover Outbound {id}: {e}");
         } else {
-            info!("Recovered stuck Outbound {id} (was InProgress)");
+            info!(
+                "Recovered stuck Outbound {id} (InProgress {claimed_age_secs}s, past the {:?} lease)",
+                lease
+            );
         }
     }
 }
@@ -320,8 +351,11 @@ async fn drain_once(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let now = Timestamp::now();
     let status = OutboundStatus::Queued;
-    let rows = toasty::query!(Outbound filter .status == #status).exec(db).await
+    let mut rows = toasty::query!(Outbound filter .status == #status).exec(db).await
         .map_err(|e| err("failed to fetch queued Outbound rows", e))?;
+    // Deterministic FIFO: claim the oldest job (lowest id) first. The query has
+    // no ORDER BY, so sort explicitly to keep the claim order stable across ticks.
+    rows.sort_by_key(|r| r.id);
 
     for job in rows {
         if let Some(next) = job.next_attempt_at {
@@ -333,7 +367,16 @@ async fn drain_once(
         // Atomically claim this job before any network I/O, so only one worker
         // (across processes) proceeds with it. A peer that reached the job first
         // has moved it off `Queued`, so `claim` returns `None` and we skip it.
-        let claimed = claim(db, job.id).await?;
+        let claimed = match claim(db, job.id).await {
+            Ok(c) => c,
+            Err(e) => {
+                // A claim failure (e.g. a transient DB error opening the claim
+                // transaction) must not abort the whole tick — log it and move on
+                // to the next job. This one stays `Queued` and is retried later.
+                warn!("Failed to claim Outbound {}; skipping this tick: {e}", job.id);
+                continue;
+            }
+        };
         if let Some(job) = claimed {
             let id = job.id;
             if let Err(e) = deliver_one(db, job, config, now).await {
@@ -410,23 +453,72 @@ async fn claim(
 // order, then mark it `Delivered`, or re-queue / fail it. The caller has
 // already flipped this job to `InProgress`, so this worker owns it exclusively
 // and only resolves the terminal / re-queued state below.
+//
+// Every step *before* the SMTP handoff (loading the message, building the
+// envelope, resolving MX) can fail — transiently (a DB blip, a DNS timeout) or
+// permanently (a malformed address, a domain with no MX). All of those are routed
+// through `fail_or_requeue` so the job is retried with backoff and eventually
+// fails terminally. Returning `Err` instead would leave the job `InProgress` for
+// an unlimited reclaim/retry loop with no attempt counting (a job that can never
+// be delivered would spin forever).
 async fn deliver_one(
     db: &mut toasty::Db,
-    outbound: Outbound,
+    mut outbound: Outbound,
     config: &OutboundWorkerConfig,
     now: Timestamp,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-       // Load the message content to transmit, exactly as stored.
-    let message = Message::get_by_id(db, &outbound.message_id).await
-            .map_err(|e| err("failed to load Message for Outbound", e))?;
+    // Load the message content to transmit, exactly as stored.
+    let message = match Message::get_by_id(db, &outbound.message_id).await {
+        Ok(m) => m,
+        Err(e) => {
+            return fail_or_requeue(
+                db,
+                &mut outbound,
+                config,
+                now,
+                &format!("failed to load Message: {e}"),
+            )
+            .await;
+        }
+    };
 
-        // Build the envelope from the stored MAIL FROM and the job's RCPT TO.
-    let envelope = build_envelope(&message.mail_from, &outbound.rcpt_to)?;
+    // Build the envelope from the stored MAIL FROM and the job's RCPT TO.
+    let envelope = match build_envelope(&message.mail_from, &outbound.rcpt_to) {
+        Ok(e) => e,
+        Err(e) => {
+            return fail_or_requeue(
+                db,
+                &mut outbound,
+                config,
+                now,
+                &format!("invalid envelope: {e}"),
+            )
+            .await;
+        }
+    };
 
-        // Resolve MX hosts, highest priority first, then hand off to the transport core.
-    let hosts = lookup_mx_hosts(&outbound.rcpt_to)
-            .await
-            .map_err(|e| err("failed to look up MX hosts", e))?;
+    // Resolve MX hosts (highest priority first) — but only when no fixed relay is
+    // configured. With a relay, delivery is handed to the relay host and the
+    // recipient's own MX records are irrelevant, so a failing or absent MX lookup
+    // must not block the send.
+    let hosts = if config.transport.relay_configured() {
+        Vec::new()
+    } else {
+        match lookup_mx_hosts(&outbound.rcpt_to).await {
+            Ok(h) => h,
+            Err(e) => {
+                return fail_or_requeue(
+                    db,
+                    &mut outbound,
+                    config,
+                    now,
+                    &format!("MX lookup failed: {e}"),
+                )
+                .await;
+            }
+        }
+    };
+
     deliver_hosts(db, outbound, &message, &envelope, config, now, &hosts).await
 }
 
@@ -535,7 +627,7 @@ pub async fn deliver_hosts(
                     db,
                     outbound.id,
                     host.clone(),
-                    Some(250),
+                    Some(u16::from(response.code()) as u64),
                     Some(format!("{response:?}")),
                     )
                     .await?;
@@ -558,8 +650,22 @@ pub async fn deliver_hosts(
                  }
             Err(e) => {
                 warn!("Outbound {} failed via {host}: {e}", outbound.id);
-                record_delivery(db, outbound.id, host.clone(), None, Some(e.to_string()))
+                // Record the peer's actual reply code when the failure came
+                // from an SMTP response (None for network/TLS/timeout errors).
+                let code = e.status().map(|c| u16::from(c) as u64);
+                record_delivery(db, outbound.id, host.clone(), code, Some(e.to_string()))
                         .await?;
+                if e.is_permanent() {
+                    // 5xx = permanent failure (e.g. "550 no such user"). A
+                    // retry cannot succeed, so settle the job as terminally
+                    // `Failed` now instead of burning the whole retry budget
+                    // (and hours of backoff) on a guaranteed-failed delivery.
+                    let reason = format!("permanent failure via {host}: {e}");
+                    return fail_permanent(db, &mut outbound, &reason).await;
+                }
+                // 4xx (transient) or a network/TLS/timeout error: remember it
+                // and try the next target; `fail_or_requeue` below schedules
+                // the retry with backoff.
                 last_error = Some(format!("via {host}: {e}"));
                  }
              }
@@ -651,6 +757,33 @@ async fn fail_or_requeue(
 
     Ok(())
 }
+
+// Settle a job as terminally `Failed` for a *permanent* (non-retryable) delivery
+// failure — e.g. an SMTP 5xx reply such as "550 no such user". Unlike
+// `fail_or_requeue` this never re-queues: a permanent failure will not succeed on
+// retry, so we stop here instead of burning the retry budget and hours of backoff
+// on a delivery that is guaranteed to fail again.
+async fn fail_permanent(
+    db: &mut toasty::Db,
+    outbound: &mut Outbound,
+    reason: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let attempts = outbound.attempts + 1;
+    toasty::update! {
+        outbound {
+            status: OutboundStatus::Failed,
+            attempts,
+            next_attempt_at: None,
+            last_error: Some(reason.to_string()),
+        }
+    }
+    .exec(db)
+    .await
+    .map_err(|e| err("failed to mark Outbound Failed", e))?;
+    warn!("Outbound {} permanently failed (non-retryable): {reason}", outbound.id);
+    Ok(())
+}
+
 
 // Exponential backoff: `base_backoff * 2^(attempts-1)`, capped at `max_backoff`.
 fn backoff_delay(config: &OutboundWorkerConfig, attempts: u64) -> std::time::Duration {
@@ -927,7 +1060,7 @@ mod tests {
                 .body("Hello, test world!\r\n".to_string())
                 .expect("build message");
         let (mid, oid) =
-             enqueue_outbound(&mut db, sender, recipient, message).await.expect("enqueue_outbound");
+             enqueue_outbound(&mut db, sender, recipient, message, &[]).await.expect("enqueue_outbound");
         (db, mid, oid)
         }
 
@@ -1006,16 +1139,45 @@ mod tests {
                   attempts: 0,
                   next_attempt_at: None,
                   last_error: Some("crash".to_string()),
+                  // Backdate the claim so it is older than the reclaim lease,
+                  // simulating a crash that happened beyond the lease window.
+                  updated_at: Timestamp::now() - jiff::Span::new().minutes(30),
                    }
                }
                .exec(&mut db)
                .await
                .unwrap();
           let oid = job.id;
-          reclaim_in_progress(&mut db).await;
+          reclaim_in_progress(&mut db, OutboundWorkerConfig::default().reclaim_lease).await;
           let reread = load_outbound(&mut db, oid).await;
           assert_eq!(reread.status, OutboundStatus::Queued, "stale job reclaimed");
           assert!(reread.next_attempt_at.is_none());
+        }
+
+        // A claim *within* the lease is still in flight on a live worker: reclaim
+        // must leave it alone so a second worker cannot pick it up and double-send.
+        #[tokio::test]
+        async fn reclaim_in_progress_leaves_recent_claims_alone() {
+            let mut db = crate::app::AppState::connect_in_memory().await.unwrap().db;
+            let job = toasty::create! {
+                Outbound {
+                    message_id: 0,
+                    rcpt_to: "fresh@x.example".to_string(),
+                    sender_id: "s@x.example".to_string(),
+                    status: OutboundStatus::InProgress,
+                    attempts: 0,
+                    next_attempt_at: None,
+                    last_error: None,
+                    // `updated_at` defaults to now => within the lease => protected.
+                }
+            }
+            .exec(&mut db)
+            .await
+            .unwrap();
+            let oid = job.id;
+            reclaim_in_progress(&mut db, OutboundWorkerConfig::default().reclaim_lease).await;
+            let reread = load_outbound(&mut db, oid).await;
+            assert_eq!(reread.status, OutboundStatus::InProgress, "recent claim left in flight");
         }
 
         // ----- the actual SMTP handoff, against the local sink -----
@@ -1161,5 +1323,105 @@ mod tests {
         let tls = build_outbound_tls(&t, "smtp.example.com").expect("tls builds");
         assert!(!matches!(tls, Tls::None), "mode {mode:?} produced a TLS selection");
           }
+        }
+
+        // An SMTP sink that permanently rejects the recipient with a 550 (a hard
+        // failure, e.g. "user unknown"). Used to verify `deliver_hosts` classifies
+        // a 5xx as permanent and settles the job as terminally `Failed` instead of
+        // re-queueing a delivery that can never succeed.
+        async fn smtp_reject_sink_port() -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let (sock, _) = match listener.accept().await {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                    tokio::spawn(handle_reject_sink_session(sock));
+                }
+            });
+            port
+        }
+
+        // Drive one connection: greet, accept MAIL, but reject RCPT with 550.
+        async fn handle_reject_sink_session(sock: tokio::net::TcpStream) {
+            let (rd, mut wr) = split(sock);
+            let mut reader = BufReader::new(rd);
+            let mut buf: Vec<u8> = Vec::new();
+            write_resp(&mut wr, b"220 sink ESMTP\r\n").await;
+            loop {
+                // `read_until` *appends* to `buf`; clear it first so `cmd` below
+                // reflects only the current line. Without this the accumulated
+                // script always starts with "EHLO" and every command would take
+                // the first branch (the 550 rejection would never fire).
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf).await;
+                match n {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                let cmd = String::from_utf8_lossy(&buf).trim_end().to_ascii_uppercase();
+                if cmd.starts_with("EHLO") || cmd.starts_with("HELO") {
+                    write_resp(&mut wr, b"250 sink\r\n").await;
+                } else if cmd.starts_with("MAIL") {
+                    write_resp(&mut wr, b"250 OK\r\n").await;
+                } else if cmd.starts_with("RCPT") {
+                    // 550 = permanent negative completion -> lettre Kind::Permanent.
+                    write_resp(
+                        &mut wr,
+                        b"550 5.1.1 <recipient>: Recipient address rejected: User unknown\r\n",
+                    )
+                    .await;
+                } else if cmd.starts_with("QUIT") {
+                    write_resp(&mut wr, b"221 bye\r\n").await;
+                    break;
+                } else {
+                    write_resp(&mut wr, b"250 OK\r\n").await;
+                }
+            }
+        }
+
+        // A 5xx reply is a *permanent* failure: `deliver_hosts` must settle the job
+        // as terminally `Failed` (recording the real 550 code) instead of burning
+        // the retry budget re-queueing a delivery that can never succeed.
+        #[tokio::test]
+        async fn deliver_hosts_permanent_550_marks_failed() {
+            let (mut db, mid, oid) =
+                fresh_message_and_job("alice@example.com", "bob@other.example").await;
+            let outbound = load_outbound(&mut db, oid).await;
+            let stored = Message::get_by_id(&mut db, &mid).await.expect("stored message present");
+            let envelope =
+                build_envelope(&stored.mail_from, &outbound.rcpt_to).expect("build envelope");
+            let port = smtp_reject_sink_port().await;
+            let cfg = OutboundWorkerConfig::default().with_submission_port(port);
+            deliver_hosts(
+                &mut db,
+                outbound,
+                &stored,
+                &envelope,
+                &cfg,
+                jiff::Timestamp::now(),
+                &["127.0.0.1".to_string()],
+            )
+            .await
+            .expect("permanent failure is handled, not returned as an error");
+            let job = load_outbound(&mut db, oid).await;
+            assert_eq!(job.status, OutboundStatus::Failed, "550 => terminal Failed, not requeued");
+            assert_eq!(job.attempts, 1, "one attempt before giving up");
+            assert!(job.next_attempt_at.is_none(), "no retry scheduled for a permanent failure");
+            assert!(
+                job.last_error.as_deref().is_some_and(|e| e.contains("permanent")),
+                "permanent reason recorded"
+            );
+            // The audit row records the peer's real 550 code, not a hardcoded one.
+            let statuses =
+                toasty::query!(DeliveryStatus filter .outbound_id == #oid)
+                    .exec(&mut db)
+                    .await
+                    .unwrap();
+            assert_eq!(statuses.len(), 1, "one DeliveryStatus row for the rejected attempt");
+            assert_eq!(statuses[0].code, Some(550), "recorded the actual 550 reply code");
         }
 }

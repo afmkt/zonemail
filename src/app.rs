@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::db::{Domain, Mailbox, Record};
 // use std::path::Path;
 // use tokio::fs::*;
-use tracing::info;
+use tracing::{info, warn};
 
 // async fn ensure_dir(dir: &Path) -> Result<(), std::io::Error> {
 //     let exists = try_exists(dir).await?;
@@ -31,7 +31,7 @@ impl AppState {
     pub async fn init(config: &Config) -> Result<Self, Box<dyn std::error::Error>> {
         let driver = toasty_driver_turso::Turso::file(&config.database_url).concurrent_writes();
 
-        let db = toasty::Db::builder()
+        let mut db = toasty::Db::builder()
             .models(toasty::models!(crate::*))
             .build(driver)
             .await?;
@@ -50,6 +50,13 @@ impl AppState {
                     return Err(Box::new(e));
                 }
             }
+        }
+
+        // Ensure the Message-ID dedup index exists on this database, even if it
+        // was created before the index was introduced (push_schema bails at
+        // CREATE TABLE on an existing table and never reaches CREATE INDEX).
+        if let Err(e) = ensure_message_id_header_index(&mut db).await {
+            warn!("message_id_header index not ensured (performance only): {e}");
         }
 
         let mut ctx = Self {
@@ -89,7 +96,7 @@ impl AppState {
      async fn from_driver(
          driver: toasty_driver_turso::Turso,
       ) -> Result<Self, Box<dyn std::error::Error>> {
-        let db = toasty::Db::builder()
+        let mut db = toasty::Db::builder()
         .models(toasty::models!(crate::*))
         .build(driver)
         .await?;
@@ -104,6 +111,11 @@ impl AppState {
                     return Err(Box::new(e));
                 }
             }
+        }
+
+        // See `AppState::init` — ensure the dedup index on this database too.
+        if let Err(e) = ensure_message_id_header_index(&mut db).await {
+            warn!("message_id_header index not ensured (performance only): {e}");
         }
 
         Ok(Self {
@@ -174,5 +186,49 @@ impl AppState {
         }
 
         Ok(())
+    }
+}
+
+/// Ensure the index that backs the inbound Message-ID de-duplication lookup
+/// (`Message.message_id_header`) exists.
+///
+/// `push_schema` emits `CREATE TABLE` *without* `IF NOT EXISTS` and bails on the
+/// first already-existing table, so on a database created before this index was
+/// modelled it never reaches the `CREATE INDEX` statement. Running an idempotent
+/// `CREATE INDEX IF NOT EXISTS` here guarantees the index on both fresh and
+/// existing databases, keeping the dedup query indexed instead of a full scan.
+///
+/// Table/column names follow Toasty's convention: struct `Message` -> table
+/// `messages`, field `message_id_header` -> column `message_id_header`.
+async fn ensure_message_id_header_index(db: &mut toasty::Db) -> Result<(), toasty::Error> {
+    use toasty::Executor;
+    use toasty_core::driver::operation::{RawSql, RawSqlRet};
+    db.exec_raw_sql(RawSql {
+        sql: "CREATE INDEX IF NOT EXISTS idx_messages_message_id_header ON messages (message_id_header)".to_string(),
+        params: Vec::new(),
+        ret: RawSqlRet::None,
+    })
+    .await
+    .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dedup-index DDL must succeed against the real schema — this also
+    /// validates the Toasty table-naming (`Message` -> `messages`) and column
+    /// naming assumptions baked into the raw SQL, and its idempotency.
+    #[tokio::test]
+    async fn message_id_header_index_is_created() {
+        let mut db = AppState::connect_in_memory().await.unwrap().db;
+        let result = ensure_message_id_header_index(&mut db).await;
+        assert!(
+            result.is_ok(),
+            "CREATE INDEX on messages(message_id_header) must succeed: {:?}",
+            result.err().map(|e| e.to_string())
+        );
+        // Idempotent: a second run must not fail (IF NOT EXISTS).
+        assert!(ensure_message_id_header_index(&mut db).await.is_ok());
     }
 }

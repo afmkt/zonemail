@@ -164,25 +164,42 @@ impl KeySet {
       /// No-op for a static set. The task lives for the process; refresh failures
       /// keep the last-known-good set and retry on the next cycle.
     pub fn spawn_refresh(&self) {
+        // Floor the configured TTL so a zero/tiny `cache_ttl_secs` can't turn this
+        // loop into a busy spin, and cap the failure backoff so a downed endpoint
+        // is neither hammered at the full cadence nor stretched out forever.
+        const MIN_INTERVAL: Duration = Duration::from_secs(1);
+        const MAX_BACKOFF: Duration = Duration::from_secs(3_600);
+
         let fetcher = match &self.fetcher {
             Some(f) => f.clone(),
-              None => return,
-            };
+            None => return,
+        };
         let cache = self.cache.clone();
-        let ttl = self.ttl;
+        let base_ms = self.ttl.max(MIN_INTERVAL).as_millis().min(u64::MAX as u128) as u64;
+        let max_backoff_ms = MAX_BACKOFF.as_millis() as u64;
         tokio::spawn(async move {
-             loop {
+            let mut failures: u32 = 0;
+            loop {
                 match fetcher.fetch().await {
                     Ok(set) => {
                         if let Ok(mut w) = cache.write() {
-                             *w = Some(CachedSet::new(set));
-                            }
+                            *w = Some(CachedSet::new(set));
                         }
-                      Err(_) => { /* keep the last-known-good set */ }
-                      }
-                  tokio::time::sleep(ttl).await;
-               }
-             });
+                        failures = 0;
+                    }
+                    // Keep the last-known-good set on failure; the delay below
+                    // backs off exponentially so a failing endpoint is not spammed.
+                    Err(_) => failures = failures.saturating_add(1),
+                }
+                let delay_ms = if failures == 0 {
+                    base_ms
+                } else {
+                    let shift = failures.saturating_sub(1).min(16);
+                    base_ms.saturating_mul(1u64 << shift).min(max_backoff_ms)
+                };
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        });
         }
 }
 

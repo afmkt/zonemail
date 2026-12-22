@@ -32,6 +32,9 @@ RFC-7807-style error document, and list endpoints are paginated (`limit`/`offset
 - **Domains** — `GET|POST /domains`, `GET|PATCH|DELETE /domains/{id}`
 - **Mailboxes** (a provisioned email address) —
   `GET|POST /mailboxes`, `GET|PATCH|DELETE /mailboxes/{id}`
+- **DNS records** — `GET|POST /records`, `GET|PATCH|DELETE /records/{id}`
+  (a record's `domain_id` must reference a provisioned domain; records can also
+  be pre-seeded via config)
 - **Send mail** — `POST /mail` (enqueues one delivery job per recipient)
 - **Message history** — list a mailbox's messages
   (`/mailboxes/{id}/messages`, `/inbox`, `/sent`, filterable by direction),
@@ -91,8 +94,9 @@ RFC-7807-style error document, and list endpoints are paginated (`limit`/`offset
 
 - A custom **authoritative UDP** DNS server (`hickory`), answering queries
   directly from the database.
-- Returns `NXDOMAIN` for unknown names; multiple A/MX/TXT/PTR records per name
-  are supported.
+- Returns `NXDOMAIN` for names absent from the zone, and `NODATA` (`NOERROR`
+  with no answers) for a known name queried for a type it has no records of;
+  multiple A/MX/TXT/PTR records per name are supported.
 - **Answered record types**: `A`, `MX`, `TXT`, `PTR`.
 - A broad `RecordType` enum is modeled, and many are stored, but only the four
   above are serialized into responses today.
@@ -138,8 +142,6 @@ Set expectations so you can decide whether it covers your use case:
   a `[smtp_tls]` table, and **outbound** transport security is opt-in via a
   parallel `[outbound]` table (STARTTLS / SMTPS + an optional authenticated
   relay). No TLS on the DNS listener.
-- **No API for creating DNS records** — they are seeded via config (or added by
-  other means); the API manages domains and mailboxes, not records.
 - **No catch-all / wildcard mailboxes** — forwarding is configured per address.
 - **Limited DNS**: authoritative, UDP-only, no DNSSEC, and only `A`/`MX`/`TXT`/
   `PTR` responses are supported for now.

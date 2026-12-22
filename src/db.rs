@@ -138,7 +138,12 @@ impl From<HickoryRecordType> for RecordType {
             HickoryRecordType::TXT => RecordType::TXT,
             HickoryRecordType::Unknown(_code) => RecordType::Unknown,
             HickoryRecordType::ZERO => RecordType::ZERO,
-            _ => panic!("Unsupported HickoryRecordType: {:?}", value),
+            // Defensive fallback: every variant of the pinned hickory is handled
+            // above, but this conversion runs on the DNS hot path for each wire
+            // query type. Mapping an unexpected/future variant to `Unknown` keeps
+            // a malformed or novel query from panicking the handler task; a query
+            // for it then resolves to no records (NODATA/NXDOMAIN) instead.
+            _ => RecordType::Unknown,
         }
     }
 }
