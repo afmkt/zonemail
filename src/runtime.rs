@@ -61,7 +61,9 @@ impl Daemon {
     let identity = cfg.smtp_tls
                  .identity()
                 .map_err(|e| format!("failed to build SMTP TLS identity: {e}"))?;
-         let services = ServiceManager::new(&cfg, app.clone(), identity);
+        let dns_dot_identity = cfg.dns_tls.identity().map_err(|e| format!("failed to build DNS TLS identity: {e}"))?;
+        let dnssec = crate::dnssec::DnssecSigner::load(&cfg.dnssec).map_err(|e| format!("failed to load DNSSEC signer: {e}"))?;
+        let services = ServiceManager::new(&cfg, app.clone(), identity, dns_dot_identity, dnssec);
         Ok(Self { cfg, app, services })
      }
 

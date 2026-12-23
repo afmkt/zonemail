@@ -58,12 +58,26 @@ SMTP also live in-process as controllable listeners.
 
 * **Purpose**: A lightweight authoritative UDP DNS server for the instance's
     provisioned domains.
-* **Functionality**: Answers `A`, `MX`, `TXT`, and `PTR` queries by
-    looking the name up in the database (other stored types are accepted by
-    the API but not yet serialized — see `docs/DNS_ROADMAP.md` Phase 0/1).
-    It is authoritative (no recursion, no DNSSEC, UDP-only) and is itself a
-    controllable `Service::Dns`.
-* **TLS**: The DNS listener is not TLS-wrapped.
+* **Functionality**: Answers `A`, `AAAA`, `MX`, `TXT`, `PTR`, `CNAME`, `NS`,
+    `SOA`, `SRV`, `HINFO`, `CAA`, `DNSKEY`, and `DS` by looking the owner
+    name up in the database. Provisioned domains are authoritative **zones**
+    (longest-suffix match, SOA/NS parameters on the `Zone` row); records
+    carry an owner FQDN (`name`) separate from the provisioning `domain_id`.
+    Matching is case-insensitive; empty non-terminals answer NODATA, CNAMEs
+    are chased one hop, and `*.` wildcards match a single label. It is
+    authoritative (no recursion) and is itself a controllable `Service::Dns`.
+* **Transport**: UDP + TCP on the configured port (RFC 1035 §4.2), with a
+    per-source rate limiter and a bound on concurrent handlers. Optional
+    DNS-over-TLS (DoT, 853) and DNS-over-HTTPS (`/dns-query`) behind a
+    `[dns_tls]` table reusing the SMTP certificate machinery.
+* **DNSSEC** (opt-in, `[dnssec]`): a single ECDSA P-256 ZSK (PKCS#8 file,
+    generated on first boot) signs answer/authority RRsets on the fly and
+    publishes `DNSKEY`/`DS`; negative answers carry signed `NSEC` denial.
+    Unsigned zones work unchanged when disabled.
+* **Transfers**: `AXFR`/`IXFR` over TCP, loopback-only by default
+    (`[dns_server] axfr_allowed_ips`, optional TSIG). `GET /metrics` exposes
+    DNS query counters. DNS UPDATE (RFC 2136) is refused: the HTTP API is
+    the only write path.
 
 ### C. Inbound Mail Server (`smtpd` + `tokio`)
 

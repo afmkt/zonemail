@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::db::{Domain, Mailbox, Record};
+use crate::db::{Domain, Mailbox, Record, Zone};
 // use std::path::Path;
 // use tokio::fs::*;
 use tracing::{info, warn};
@@ -25,6 +25,10 @@ pub struct AppState {
     /// The JWT authn/authz enforcer. `None`/disabled ⇒ the guard is a no-op and
     /// the API is fully open, exactly as before the feature existed.
     pub auth: std::sync::Arc<crate::auth::AuthService>,
+    /// DNS query counters backing `GET /metrics`.
+    pub dns_metrics: std::sync::Arc<crate::dns::DnsMetrics>,
+    /// Whether the API serves RFC 8484 DoH at `/dns-query` (`[dns_tls]`).
+    pub doh_enabled: bool,
 }
 
 impl AppState {
@@ -33,11 +37,9 @@ impl AppState {
 
         let mut ctx = Self {
             db,
-            // Build the authenticator from config. Auth is enabled by default;
-            // `AuthService::build` fails closed (no key material / no roles)
-            // rather than silently running an open API. Set
-            // `auth.enabled = false` explicitly to opt out.
             auth: crate::auth::AuthService::build(&config.auth)?,
+            dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
+            doh_enabled: config.dns_tls.doh_enabled,
         };
 
         // 3. Seed data from config (idempotent: safe to restart with the same
@@ -58,10 +60,9 @@ impl AppState {
     pub async fn connect(database_url: &str) -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
             db: open_db_for_url(database_url).await?,
-            // `connect` takes no config, so authentication stays disabled for
-            // this helper. Production startup goes through `init`, which
-            // builds the enforcer from config (enabled by default).
             auth: crate::auth::AuthService::disabled(),
+            dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
+            doh_enabled: false,
         })
     }
 
@@ -73,6 +74,8 @@ impl AppState {
         Ok(Self {
             db: open_db(toasty_driver_turso::Turso::in_memory().concurrent_writes()).await?,
             auth: crate::auth::AuthService::disabled(),
+            dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
+            doh_enabled: false,
         })
     }
     async fn seed_from_config(
@@ -81,14 +84,30 @@ impl AppState {
     ) -> Result<(), Box<dyn std::error::Error>> {
         // Seed Domains
         for domain_id in &config.domains {
-            // Check if domain already exists, or upsert/create it idempotently
-            let domain_exists = Domain::get_by_id(&mut self.db, domain_id).await.is_ok();
-            if !domain_exists {
-                let domain: Domain = domain_id.clone().into();
-                toasty::create!(Domain { id: domain.id })
+            let normalized = crate::db::normalize_dns_name(domain_id);
+            if Domain::get_by_id(&mut self.db, &normalized).await.is_err() {
+                toasty::create!(Domain { id: normalized.clone() })
                     .exec(&mut self.db)
                     .await?;
-                info!("Seeded domain: {}", domain_id);
+                info!("Seeded domain: {normalized}");
+            }
+            // Every provisioned domain is also an authoritative zone.
+            if crate::db::Zone::get_by_id(&mut self.db, &normalized).await.is_err() {
+                let zone = crate::db::Zone::defaults_for(&normalized);
+                toasty::create!(Zone {
+                    id: zone.id,
+                    mname: zone.mname,
+                    rname: zone.rname,
+                    serial: zone.serial,
+                    refresh: zone.refresh,
+                    retry: zone.retry,
+                    expire: zone.expire,
+                    minimum: zone.minimum,
+                    ttl: zone.ttl,
+                })
+                .exec(&mut self.db)
+                .await?;
+                info!("Seeded zone: {normalized}");
             }
         }
 
@@ -127,12 +146,16 @@ impl AppState {
                 .exec(&mut self.db)
                 .await?;
             if existing.iter().any(|r| {
-                r.record_type == record.record_type && r.value == record.value
+                crate::db::record_owner_name(r) == record.name
+                    && r.record_type == record.record_type
+                    && r.value == record.value
             }) {
                 continue;
             }
             toasty::create!(Record {
                 domain_id: record.domain_id,
+                name: record.name,
+                zone_id: record.zone_id,
                 record_type: record.record_type,
                 value: record.value,
                 ttl: record.ttl,
@@ -242,6 +265,13 @@ where
         warn!("message_id_header index not ensured (performance only): {e}");
     }
 
+    // Migrate pre-zone-model databases: `push_schema` bails on the first
+    // already-existing table, so the new `zones` table and the `records`
+    // `name`/`zone_id` columns are ensured here (idempotent, best-effort).
+    if let Err(e) = ensure_zone_schema(&mut db).await {
+        warn!("zone schema migration not ensured: {e}");
+    }
+
     Ok(db)
 }
 
@@ -266,6 +296,29 @@ async fn ensure_message_id_header_index(db: &mut toasty::Db) -> Result<(), toast
     })
     .await
     .map(|_| ())
+}
+
+/// Best-effort migration for databases created before the Phase 1 zone
+/// model: create the `zones` table if absent and add `records.name` /
+/// `records.zone_id` columns if absent. Duplicate-column errors mean the
+/// column already exists and are ignored; fresh databases already have
+/// everything via `push_schema`.
+async fn ensure_zone_schema(db: &mut toasty::Db) -> Result<(), toasty::Error> {
+    use toasty::Executor;
+    use toasty_core::driver::operation::{RawSql, RawSqlRet};
+    async fn run(db: &mut toasty::Db, sql: &str) -> Result<(), toasty::Error> {
+        db.exec_raw_sql(RawSql {
+            sql: sql.to_string(),
+            params: Vec::new(),
+            ret: RawSqlRet::None,
+        })
+        .await
+        .map(|_| ())
+    }
+    let _ = run(db, "CREATE TABLE IF NOT EXISTS zones (id TEXT PRIMARY KEY, mname TEXT NOT NULL, rname TEXT NOT NULL, serial INTEGER NOT NULL, refresh INTEGER NOT NULL, retry INTEGER NOT NULL, expire INTEGER NOT NULL, minimum INTEGER NOT NULL, ttl INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '')").await;
+    let _ = run(db, "ALTER TABLE records ADD COLUMN name TEXT NOT NULL DEFAULT ''").await;
+    let _ = run(db, "ALTER TABLE records ADD COLUMN zone_id TEXT NOT NULL DEFAULT ''").await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -317,6 +370,7 @@ mod tests {
         cfg.domains = vec!["example.com".to_string()];
         cfg.records = vec![crate::db::RecordDTO {
             domain_id: "example.com".to_string(),
+            name: None,
             record_type: crate::db::RecordType::A,
             value: "1.2.3.4".to_string(),
             ttl: 60,

@@ -92,14 +92,23 @@ RFC-7807-style error document, and list endpoints are paginated (`limit`/`offset
 
 ### DNS
 
-- A custom **authoritative UDP** DNS server (`hickory`), answering queries
-  directly from the database.
-- Returns `NXDOMAIN` for names absent from the zone, and `NODATA` (`NOERROR`
-  with no answers) for a known name queried for a type it has no records of;
-  multiple A/MX/TXT/PTR records per name are supported.
-- **Answered record types**: `A`, `MX`, `TXT`, `PTR`.
-- A broad `RecordType` enum is modeled, and many are stored, but only the four
-  above are serialized into responses today.
+- A custom **authoritative DNS server** (`hickory`), answering queries
+  directly from the database over **UDP + TCP**, with optional **DoT (853)**
+  and **DoH** (`/dns-query`) via `[dns_tls]`.
+- Zone model: provisioned `Domain`s are authoritative `Zone`s (SOA/NS
+  parameters); records carry an owner FQDN (`name`), so subdomain records
+  resolve without a separate `Domain` per host. Case-insensitive matching,
+  empty non-terminals (NODATA), one-hop CNAME chasing, and `*.` wildcards.
+- Returns `NXDOMAIN` for names absent from the zone, `NODATA` for a known
+  name queried for a type it has no records of, `REFUSED` out of zone,
+  `SERVFAIL` on DB errors, and `FORMERR` for multi-question packets.
+- **Answered record types**: `A`, `AAAA`, `MX`, `TXT`, `PTR`, `CNAME`, `NS`,
+  `SOA`, `SRV`, `HINFO`, `CAA`, `DNSKEY`, `DS` (plus `RRSIG`/`NSEC` when
+  DNSSEC is enabled). `AXFR`/`IXFR` over TCP (loopback by default, optional
+  TSIG); query counters at `GET /metrics`.
+- **DNSSEC** is opt-in via `[dnssec]` (ECDSA P-256 ZSK, on-the-fly RRSIG
+  signing, `NSEC` denial, `DNSKEY`/`DS` at apexes); unsigned zones work
+  unchanged when disabled.
 
 ### Configuration
 
@@ -145,8 +154,9 @@ Set expectations so you can decide whether it covers your use case:
   parallel `[outbound]` table (STARTTLS / SMTPS + an optional authenticated
   relay). No TLS on the DNS listener.
 - **No catch-all / wildcard mailboxes** — forwarding is configured per address.
-- **Limited DNS**: authoritative, UDP-only, no DNSSEC, and only `A`/`MX`/`TXT`/
-  `PTR` responses are supported for now.
+- **Authoritative only**: no recursive resolution, no DNS UPDATE (writes go
+  through the HTTP API), and DNSSEC uses a single ZSK with `NSEC` denial
+  (no `NSEC3`, no KSK/ZSK split or rollover yet).
 - **API authentication is enabled by default** (JWT bearer, default-deny;
   `health`/`doc` stay public). Boot fails closed without key material and
   roles; set `auth.enabled = false` explicitly only for local/dev use.
@@ -163,7 +173,7 @@ Set expectations so you can decide whether it covers your use case:
 - `src/api.rs` — REST API routes, DTOs, and envelope/problem conventions.
 - `src/email.rs` — inbound SMTP listener and the MIME parse/forward path.
 - `src/send.rs` — the outbound queue producer and the delivery worker.
-- `src/dns.rs` — the authoritative UDP DNS server.
+- `src/dns.rs` / `src/dnssec.rs` — the authoritative DNS server and DNSSEC signing.
 - `src/db.rs` — data model (domains, records, mailboxes, messages, queue).
 - `src/services.rs` — start/stop control plane for the optional listeners.
 - `src/config.rs` — TOML + environment configuration loading.

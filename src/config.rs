@@ -76,6 +76,20 @@ pub struct Config {
      /// `submission_port` (`:25`). See [`OutboundTransport`].
      #[serde(default)]
     pub outbound: OutboundTransport,
+    /// DNS server posture: AXFR allowlist, concurrency bound, per-source rate
+    /// limiting, optional TSIG. Absent by default — loopback-only AXFR, 256
+    /// concurrent handlers, 100 req/s per source. See [`DnsConfig`].
+    /// (Field is `dns_server` in TOML: the bare `dns` key is the DNS port.)
+    #[serde(default, rename = "dns_server")]
+    pub dns_config: DnsConfig,
+    /// DNS-over-TLS (DoT, 853) / DNS-over-HTTPS (DoH) settings. Absent by
+    /// default — plaintext UDP+TCP only. See [`DnsTlsConfig`].
+    #[serde(default)]
+    pub dns_tls: DnsTlsConfig,
+    /// DNSSEC signing settings. Disabled by default; unsigned zones keep
+    /// working when `enabled` is false. See [`DnssecConfig`].
+    #[serde(default)]
+    pub dnssec: DnssecConfig,
 }
 
 impl Default for Config {
@@ -93,6 +107,9 @@ impl Default for Config {
             auth: AuthConfig::default(),
              smtp_tls: SmtpTlsConfig::default(),
              outbound: OutboundTransport::default(),
+            dns_config: DnsConfig::default(),
+            dns_tls: DnsTlsConfig::default(),
+            dnssec: DnssecConfig::default(),
          }
     }
 }
@@ -216,7 +233,7 @@ impl AuthConfig {
       /// The resources that stay public by default. Exposed for testing and as the
       /// fallback the guard uses when config omits `public`.
     pub fn default_public() -> Vec<String> {
-      ["health", "doc"].into_iter().map(String::from).collect()
+      ["health", "doc", "metrics"].into_iter().map(String::from).collect()
      }
 }
 
@@ -681,6 +698,165 @@ impl OutboundTransport {
         if self.submission_port == 0 { 25 } else { self.submission_port }
     }
 }
+
+// ===========================================================================
+// DNS server posture ([dns])
+// ===========================================================================
+
+/// TSIG shared-secret authentication for AXFR/IXFR (RFC 8945). When set,
+/// zone transfers require a correctly signed request from a listed peer;
+/// when unset, transfers are restricted to the `axfr_allowed_ips` allowlist
+/// (loopback only by default).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TsigConfig {
+    /// Key name, e.g. `axfr-key.example.com.`.
+    pub key_name: String,
+    /// Base64-encoded shared secret.
+    pub secret_b64: String,
+}
+
+/// DNS server limits and transfer policy. Defaults preserve the historical
+/// behaviour for ordinary queries while bounding flood damage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsConfig {
+    /// IPs allowed to request AXFR/IXFR. Empty (default) = loopback only.
+    pub axfr_allowed_ips: Vec<String>,
+    /// Bound on concurrent query handler tasks (UDP/TCP/DoT share it).
+    pub max_concurrent: usize,
+    /// Per-source-IP query rate (token bucket refill, queries/second).
+    pub rate_limit_per_sec: u32,
+    /// Per-source-IP token bucket capacity (burst).
+    pub rate_limit_burst: u32,
+    /// Optional TSIG key required for zone transfers.
+    pub tsig: Option<TsigConfig>,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            axfr_allowed_ips: Vec::new(),
+            max_concurrent: 256,
+            rate_limit_per_sec: 100,
+            rate_limit_burst: 200,
+            tsig: None,
+        }
+    }
+}
+
+impl DnsConfig {
+    /// Whether `ip` may request a zone transfer: explicit allowlist, else
+    /// loopback only.
+    pub fn axfr_allowed(&self, ip: std::net::IpAddr) -> bool {
+        if self.axfr_allowed_ips.is_empty() {
+            return ip.is_loopback();
+        }
+        self.axfr_allowed_ips.iter().any(|entry| {
+            if let Ok(net) = entry.parse::<std::net::IpAddr>() {
+                net == ip
+            } else if let Some((base, prefix)) = entry.split_once('/') {
+                // `a.b.c.d/prefix` — check by masking both addresses.
+                let Ok(base) = base.parse::<std::net::IpAddr>() else { return false };
+                let Ok(prefix) = prefix.parse::<u8>() else { return false };
+                match (base, ip) {
+                    (std::net::IpAddr::V4(b), std::net::IpAddr::V4(a)) => {
+                        let mask = if prefix == 0 { 0 } else if prefix >= 32 { u32::MAX } else { u32::MAX << (32 - prefix) };
+                        (u32::from_be_bytes(b.octets())) & mask == (u32::from_be_bytes(a.octets())) & mask
+                    }
+                    (std::net::IpAddr::V6(b), std::net::IpAddr::V6(a)) => {
+                        let mask: u128 = if prefix == 0 { 0 } else if prefix >= 128 { u128::MAX } else { u128::MAX << (128 - prefix) };
+                        (u128::from_be_bytes(b.octets())) & mask == (u128::from_be_bytes(a.octets())) & mask
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        })
+    }
+}
+
+// ===========================================================================
+// DNS-over-TLS / DNS-over-HTTPS ([dns_tls])
+// ===========================================================================
+
+/// Encrypted DNS transports. `dot_port` (conventionally 853) starts a DoT
+/// listener reusing the `[smtp_tls]` certificate machinery; `doh_enabled`
+/// exposes `GET/POST /dns-query` (RFC 8484) on the API listener. Default:
+/// both off — plaintext UDP+TCP only.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DnsTlsConfig {
+    /// DoT listener port. `0` (default) disables DoT.
+    pub dot_port: u16,
+    /// Whether the API serves RFC 8484 DoH at `/dns-query`.
+    pub doh_enabled: bool,
+    /// Certificate source, required when `dot_port` is non-zero.
+    pub cert_source: Option<CertSource>,
+}
+
+impl DnsTlsConfig {
+    pub fn dot_enabled(&self) -> bool { self.dot_port != 0 }
+
+    pub fn dot_addr(&self, host: &str) -> Option<std::net::SocketAddr> {
+        if !self.dot_enabled() {
+            return None;
+        }
+        format!("{host}:{}", self.dot_port).parse().ok()
+    }
+
+    /// Build the TLS identity for DoT, mirroring `SmtpTlsConfig::identity`.
+    pub fn identity(&self) -> Result<Option<native_tls::Identity>, String> {
+        if matches!(self.cert_source.as_ref(), Some(CertSource::Acme { .. })) {
+            return Err("dns_tls cert_source 'acme' is not yet implemented".to_string());
+        }
+        if !self.dot_enabled() {
+            return Ok(None);
+        }
+        let Some(CertSource::Files { cert_path, key_path }) = &self.cert_source else {
+            return Err("dns_tls requires a `cert_source` when `dot_port` is non-zero".to_string());
+        };
+        let cert = std::fs::read(cert_path).map_err(|e| format!("failed to read dns_tls cert '{cert_path}': {e}"))?;
+        let key = std::fs::read(key_path).map_err(|e| format!("failed to read dns_tls key '{key_path}': {e}"))?;
+        native_tls::Identity::from_pkcs8(&cert, &key).map(Some).map_err(|e| {
+            format!("failed to build TLS identity from '{cert_path}'/'{key_path}': {e} (key must be PKCS#8 PEM)")
+        })
+    }
+}
+
+// ===========================================================================
+// DNSSEC ([dnssec])
+// ===========================================================================
+
+/// DNSSEC signing. Disabled by default: the server stays unsigned and fully
+/// functional. When enabled, a single ZSK (ECDSA P-256 by default) signs
+/// answer/authority RRsets on the fly and publishes `DNSKEY`/`DS` at zone
+/// apexes; private keys live in a PKCS#8 file outside the DB (generated on
+/// first boot when the file is absent).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnssecConfig {
+    pub enabled: bool,
+    /// Path to the PKCS#8 private key file (created when absent).
+    pub key_path: String,
+    /// Signing algorithm name, e.g. `ECDSAP256SHA256` (default) or `ED25519`.
+    pub algorithm: String,
+    /// RRSIG validity window in seconds.
+    pub validity_secs: u32,
+}
+
+impl Default for DnssecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            key_path: "dnssec-zsk.pk8".to_string(),
+            algorithm: "ECDSAP256SHA256".to_string(),
+            validity_secs: 604_800,
+        }
+    }
+}
+
 
 // ===========================================================================
 // Tests

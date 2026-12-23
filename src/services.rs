@@ -29,7 +29,7 @@
 use crate::api::api_with_doc;
 use crate::app::AppState;
 use crate::config::Config;
-use crate::dns::run_dns_server;
+use crate::dns::{run_dns_server_with_options, DnsOptions};
 use crate::email::{build_smtp_config, build_smtps_config, run_mail_server};
 use salvo::oapi::ToSchema;
 use salvo::{affix_state, prelude::*};
@@ -245,7 +245,13 @@ impl ServiceManager {
     /// Returns `Arc<Self>` so the manager can be injected into the API router by
     /// its own shared identity; the API spawn upgrades the internal `Weak` back to
     /// this same `Arc`.
-    pub fn new(cfg: &Config, app: Arc<AppState>, identity: Option<native_tls::Identity>) -> Arc<Self> {
+    pub fn new(
+        cfg: &Config,
+        app: Arc<AppState>,
+        identity: Option<native_tls::Identity>,
+        dns_dot_identity: Option<native_tls::Identity>,
+        dnssec: Option<Arc<crate::dnssec::DnssecSigner>>,
+    ) -> Arc<Self> {
         let dns_addr = cfg
             .dns_addr()
             .expect("config dns address must be valid; validated at load");
@@ -279,6 +285,12 @@ impl ServiceManager {
         // `Arc` so the per-service `Fn` spawn can reuse them per call.
         let smtp_tls = Arc::new(cfg.smtp_tls.clone());
         let smtps_identity = Arc::new(identity);
+        let dns_options = Arc::new(DnsOptions {
+            dns: cfg.dns_config.clone(),
+            dot_identity: dns_dot_identity,
+            dot_addr: cfg.dns_tls.dot_addr(&cfg.host),
+            dnssec,
+        });
 
         let spawn: Arc<SpawnFn> = Arc::new(move |svc, addr| match svc {
             Service::Api => {
@@ -333,8 +345,9 @@ Service::Smtps => {
               }
             Service::Dns => {
                 let app = app_for_spawn.clone();
+                let opts = (*dns_options).clone();
                 let handle = tokio::spawn(async move {
-                    if let Err(e) = run_dns_server(addr, app).await {
+                    if let Err(e) = run_dns_server_with_options(addr, app, opts).await {
                         warn!("DNS server stopped: {e}");
                     }
                 });

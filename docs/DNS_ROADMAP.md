@@ -1,5 +1,14 @@
 # DNS Roadmap
 
+> **Status (implemented):** Phases 0, 1, 2, and 4 are implemented, and
+> Phase 3 (DNSSEC) is implemented in its opt-in form (single ZSK,
+> ECDSA P-256, on-the-fly RRSIG, `NSEC` denial, `DNSKEY`/`DS`).
+> Known follow-ups: `NSEC3`, KSK/ZSK split + rollover, `CDS`/`CDNSKEY`
+> synthesis (blocked by hickory-proto 0.24's private `CDNSKEY`/`CDS`
+> constructors), and the hickory 0.26 upgrade (still pinned: 0.26.3 does
+> not compile on rustc 1.95 per the `Cargo.toml` note). The text below
+> records the original plan.
+
 This roadmap turns the current DNS server — a UDP-only, exact-name-match
 authoritative responder that serializes four record types — into a
 production-grade authoritative server. It is ordered so each phase is

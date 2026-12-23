@@ -95,7 +95,12 @@ native-tls = "0.2"
 # build is fixed. Ignored in .cargo/audit.toml.
 hickory-server = "0.24"
 hickory-resolver = "0.24"
-hickory-proto = "0.24"
+# `dnssec-ring` enables the SigSigner/KeyPair signing machinery (ring
+# ECDSA P-256 / Ed25519) used by the DNSSEC phase of docs/DNS_ROADMAP.md.
+hickory-proto = { version = "0.24", features = ["dnssec-ring"] }
+# DoT (DNS-over-TLS) listener: tokio-native-tls over the same
+# `native_tls::Identity` used by SMTP TLS. Was dev-only for the SMTPS test.
+tokio-native-tls = "0.3"
 
 # Utilities
 thiserror = "1"
@@ -137,8 +142,4 @@ zonemail = { path = ".", features = ["test-support"] }
 # `zonemail` library's build graph.
 toasty-cli = "0.10"
 
-# Drives the *outbound* SMTPS (implicit-TLS) end-to-end test: this is the
-# server-side acceptor counterpart to `lettre`'s `Tls::Wrapper` client
-# already used for delivery. It is only needed by the `outbound_smtps_*`
-# self-test, so it lives here rather than in `[dependencies]`.
-tokio-native-tls = "0.3"
+# (tokio-native-tls moved to [dependencies] for the DNS-over-TLS listener.)

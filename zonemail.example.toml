@@ -234,3 +234,37 @@ mailboxes = []
 #    #   submission_port = 465
 #    #   relay = { host = "smtp.provider.net", user = "me@example.com",
 #    #             password_env = "ZONEMAIL_SMTP_PASS" }
+
+# ===========================================================================
+# DNS server posture ([dns_server]). Defaults: AXFR loopback-only, 256
+# concurrent handlers, 100 req/s per source IP (burst 200).
+# ===========================================================================
+#
+# [dns_server]
+#   axfr_allowed_ips = ["10.0.0.5", "192.168.1.0/24"]  # AXFR/IXFR peers; empty = loopback only
+#   max_concurrent = 256
+#   rate_limit_per_sec = 100
+#   rate_limit_burst = 200
+#   # Optional TSIG authentication for zone transfers (HMAC-SHA256):
+#   # tsig = { key_name = "axfr-key.example.com.", secret_b64 = "<base64 secret>" }
+
+# ===========================================================================
+# Encrypted DNS ([dns_tls]): DoT on 853 and/or DoH at /dns-query. Off by
+# default (plaintext UDP+TCP only). Reuses the [smtp_tls] cert machinery.
+# ===========================================================================
+#
+# [dns_tls]
+#   dot_port = 853
+#   doh_enabled = true
+#   cert_source = { kind = "files", cert_path = "cert.pem", key_path = "key.pem" }
+
+# ===========================================================================
+# DNSSEC ([dnssec]): opt-in signing with a single ZSK. The PKCS#8 key file
+# is generated on first boot when absent and stored outside the DB.
+# ===========================================================================
+#
+# [dnssec]
+#   enabled = true
+#   key_path = "dnssec-zsk.pk8"
+#   algorithm = "ECDSAP256SHA256"  # or "ED25519"
+#   validity_secs = 604800

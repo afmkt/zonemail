@@ -36,7 +36,10 @@ use std::sync::Arc;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use crate::app::AppState;
-use crate::db::{Domain, Inbound, Mailbox, MailboxError, Message, Outbound, Record, RecordType};
+use crate::db::{
+    normalize_dns_name, record_owner_name, Domain, Inbound, Mailbox, MailboxError, Message,
+    Outbound, Record, RecordType, Zone,
+};
 use crate::send::{enqueue_forward, enqueue_outbound};
 use crate::services::{BootMode, Service, ServiceManager, ServiceReport, ServiceResult};
 use lettre::message::{header::ContentType, Mailbox as LettreMailbox, Message as LettreMessage};
@@ -283,11 +286,15 @@ fn mailbox_resolve(res: &mut Response, existing: &Mailbox, incoming: &Mailbox) {
 fn record_resolve(
     res: &mut Response,
     rows: &[Record],
+    name: &str,
     record_type: &RecordType,
     value: &str,
     ttl: u32,
 ) -> bool {
-    match rows.iter().find(|r| r.record_type == *record_type && r.value.as_str() == value) {
+    match rows
+        .iter()
+        .find(|r| record_owner_name(r) == name && r.record_type == *record_type && r.value.as_str() == value)
+    {
         Some(existing) if existing.ttl == ttl => {
             res.status_code(StatusCode::OK);
             res.render(Json(ApiResponse::ok(RecordApiDTO::from(existing))));
@@ -295,7 +302,7 @@ fn record_resolve(
         }
         Some(_) => {
             let msg = format!(
-                "a {} record for this domain with value '{}' already exists with a different ttl",
+                "a {} record for '{name}' with value '{}' already exists with a different ttl",
                 record_type_to_string(*record_type),
                 value,
             );
@@ -343,11 +350,13 @@ pub async fn create_domain(req: &mut Request, depot: &mut Depot, res: &mut Respo
 // Idempotent: a pre-existing row of the same id *is* the requested domain;
 // the create confirms it with 200 rather than 409 so repeated creates are safe.
     if let Ok(domain) = Domain::get_by_id(&mut db, &domain_id).await {
+        let _ = ensure_zone(&mut db, &domain_id).await;
         render_domain_created(res, &domain);
         return;
         }
     match toasty::create!(Domain { id: domain_id.clone() }).exec(&mut db).await {
         Ok(domain) => {
+            let _ = ensure_zone(&mut db, &domain_id).await;
             render_domain_created(res, &domain);
             }
         Err(e) => {
@@ -883,6 +892,8 @@ pub struct RecordApiDTO {
      /// Auto-generated primary key.
     pub id: u64,
     pub domain_id: String,
+    pub name: String,
+    pub zone_id: String,
     pub record_type: String,
     pub value: String,
     pub ttl: u32,
@@ -895,6 +906,8 @@ impl From<&Record> for RecordApiDTO {
         RecordApiDTO {
             id: record.id,
             domain_id: record.domain_id.clone(),
+            name: record_owner_name(record).to_string(),
+            zone_id: record.zone_id.clone(),
             record_type: record_type_to_string(record.record_type),
             value: record.value.clone(),
             ttl: record.ttl,
@@ -915,6 +928,10 @@ impl From<Record> for RecordApiDTO {
 pub struct NewRecord {
      /// Owning domain, e.g. `example.com`; must already be provisioned.
     pub domain_id: String,
+    /// Owner name (FQDN), e.g. `mail.example.com`. Defaults to `domain_id`
+    /// (the apex). Must be the apex or a subdomain of it.
+    #[serde(default)]
+    pub name: Option<String>,
      /// DNS record type name, e.g. `MX`, `A`, `TXT`, `PTR`.
     pub record_type: String,
      /// The record's RDATA-as-text value, e.g. `10 mail.example.com`.
@@ -959,6 +976,34 @@ async fn validate_record_fields(
     Ok(())
 }
 
+/// Ensure the zone row for a provisioned apex exists (created with default
+/// SOA parameters on first use).
+async fn ensure_zone(db: &mut toasty::Db, apex: &str) -> Result<(), ApiProblem> {
+    if Zone::get_by_id(db, apex).await.is_err() {
+        let z = Zone::defaults_for(apex);
+        toasty::create!(Zone {
+            id: z.id,
+            mname: z.mname,
+            rname: z.rname,
+            serial: z.serial,
+            refresh: z.refresh,
+            retry: z.retry,
+            expire: z.expire,
+            minimum: z.minimum,
+            ttl: z.ttl,
+        })
+        .exec(db)
+        .await
+        .map_err(|e| ApiProblem::server_error(&e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Whether `name` is `apex` or a subdomain of it (the owner-name rule).
+fn owner_within_apex(name: &str, apex: &str) -> bool {
+    name == apex || name.ends_with(&format!(".{apex}"))
+}
+
 #[endpoint(
     summary = "List all DNS records",
     parameters(
@@ -975,7 +1020,8 @@ async fn validate_record_fields(
 pub async fn list_records(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let (limit, offset) = page_params(req);
     let domain_filter =
-         req.query::<String>("domain_id").map(|d| d.trim().to_lowercase());
+        req.query::<String>("domain_id").map(|d| normalize_dns_name(&d));
+    let name_filter = req.query::<String>("name").map(|n| normalize_dns_name(&n));
     let type_filter: Option<RecordType> = match req.query::<String>("record_type") {
         Some(raw) => match parse_record_type(raw.trim()) {
             Ok(t)   => Some(t),
@@ -999,6 +1045,10 @@ pub async fn list_records(req: &mut Request, depot: &mut Depot, res: &mut Respon
                 Some(d) => r.domain_id.eq_ignore_ascii_case(d),
                 None => true,
              })
+            .filter(|r| match &name_filter {
+                Some(n) => record_owner_name(r) == n,
+                None => true,
+            })
             .filter(|r| match type_filter {
                 Some(t) => r.record_type == t,
                 None => true,
@@ -1037,7 +1087,20 @@ pub async fn create_record(req: &mut Request, depot: &mut Depot, res: &mut Respo
      };
      // Normalize the owning domain (case-insensitive) and the value, then
      // validate: a non-empty value and a provisioned owning domain.
-    let domain_id = body.domain_id.trim().to_lowercase();
+    let domain_id = normalize_dns_name(&body.domain_id);
+    let name = body
+        .name
+        .as_deref()
+        .map(normalize_dns_name)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| domain_id.clone());
+    if !owner_within_apex(&name, &domain_id) {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(ApiProblem::bad_request(
+            &format!("name '{name}' is not the apex or a subdomain of '{domain_id}'"),
+        )));
+        return;
+    }
     let value = body.value.trim().to_string();
        // Parse the wire record-type name string into a `RecordType`; an unknown
        // name is a 400 so callers get a clear message.
@@ -1072,7 +1135,7 @@ pub async fn create_record(req: &mut Request, depot: &mut Depot, res: &mut Respo
                // Idempotent on the full (type, value, ttl) tuple; record_resolve
                // also 409s on a ttl mismatch. Returning means it decided (a 200 or a
                // 409), so the create must not run.
-            if record_resolve(res, &rows, &record_type, &value, body.ttl) {
+            if record_resolve(res, &rows, &name, &record_type, &value, body.ttl) {
                 return;
                }
            }
@@ -1084,6 +1147,8 @@ pub async fn create_record(req: &mut Request, depot: &mut Depot, res: &mut Respo
      }
     match toasty::create!(Record {
             domain_id: domain_id.clone(),
+            name: name.clone(),
+            zone_id: domain_id.clone(),
             record_type: record_type,
             value: value.clone(),
             ttl: body.ttl,
@@ -1105,7 +1170,7 @@ pub async fn create_record(req: &mut Request, depot: &mut Depot, res: &mut Respo
                             .exec(&mut db).await;
             match raced {
                 Ok(rows) => {
-                    if !record_resolve(res, &rows, &record_type, &value, body.ttl) {
+                    if !record_resolve(res, &rows, &name, &record_type, &value, body.ttl) {
                         res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
                         res.render(Json(ApiProblem::server_error(&e.to_string())));
                         }
@@ -1235,6 +1300,8 @@ pub async fn patch_record(req: &mut Request, depot: &mut Depot, res: &mut Respon
       // target (which needs `&mut record` for its primary key) read one
       // consistent set; we then re-read so the response carries fresh timestamps.
     let new_domain_id = record.domain_id.clone();
+    let new_name = record.name.clone();
+    let new_zone_id = record.zone_id.clone();
     let new_record_type = record.record_type;
     let new_value = record.value.clone();
     let new_ttl = record.ttl;
@@ -1247,10 +1314,12 @@ pub async fn patch_record(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let collisions = toasty::query!(Record filter .domain_id == #collide_domain).exec(&mut db).await;
     match collisions {
         Ok(rows) => {
-            if rows
-                  .iter()
-                  .any(|r| r.id != record_id && r.record_type == new_record_type && r.value == new_value)
-              {
+            if rows.iter().any(|r| {
+                r.id != record_id
+                    && record_owner_name(r) == new_name
+                    && r.record_type == new_record_type
+                    && r.value == new_value
+            }) {
                 res.status_code(StatusCode::CONFLICT);
                 res.render(Json(ApiProblem::conflict(
                          "a record with the same domain, type, and value already exists", )));
@@ -1266,6 +1335,8 @@ pub async fn patch_record(req: &mut Request, depot: &mut Depot, res: &mut Respon
     match toasty::update! {
             record {
                 domain_id: new_domain_id,
+                name: new_name,
+                zone_id: new_zone_id,
                 record_type: new_record_type,
                 value: new_value,
                 ttl: new_ttl,
@@ -1904,6 +1975,59 @@ async fn health() -> Json<ApiResponse<HealthInfo>> {
 
 /// Payload returned by the health probe, mirrored into the uniform
 /// [`ApiResponse`] success envelope like every other endpoint.
+/// DNS query counters (Prometheus text format). Public like `/health`.
+#[endpoint(summary = "DNS metrics", responses((status_code = 200, description = "Metrics in Prometheus text format")))]
+async fn metrics(depot: &mut Depot, res: &mut Response) {
+    let state = depot.get_typed_mut::<AppState>().expect("AppState not found");
+    res.status_code(StatusCode::OK);
+    res.render(salvo::writing::Text::Plain(state.dns_metrics.render()));
+}
+
+/// RFC 8484 DNS-over-HTTPS: `GET /dns-query?dns=<base64>` or
+/// `POST /dns-query` with an `application/dns-message` body. Disabled
+/// (404) unless `[dns_tls] doh_enabled` was set at boot.
+#[handler]
+async fn dns_query(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let state = depot.get_typed_mut::<AppState>().expect("AppState not found");
+    if !state.doh_enabled {
+        res.status_code(StatusCode::NOT_FOUND);
+        res.render(Json(ApiProblem::not_found("dns-over-https is not enabled")));
+        return;
+    }
+    let wire: Option<Vec<u8>> = if let Some(dns) = req.query::<String>("dns") {
+        STANDARD.decode(dns.trim()).ok()
+    } else {
+        req.payload().await.ok().map(|b| b.to_vec())
+    };
+    let Some(wire) = wire.filter(|w| !w.is_empty()) else {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(ApiProblem::bad_request("missing or invalid `dns` query parameter / body")));
+        return;
+    };
+    let peer = match req.remote_addr() {
+        salvo::conn::SocketAddr::IPv4(v4) => std::net::SocketAddr::V4(*v4),
+        salvo::conn::SocketAddr::IPv6(v6) => std::net::SocketAddr::V6(*v6),
+        _ => "127.0.0.1:0".parse().unwrap(),
+    };
+    let state_arc = Arc::new((*state).clone());
+    let responses = crate::dns::build_responses(
+        &wire,
+        &state_arc,
+        crate::dns::Transport::Doh,
+        peer,
+        &crate::dns::DnsOptions::default(),
+    )
+    .await;
+    let Some(resp) = responses.into_iter().next() else {
+        res.status_code(StatusCode::BAD_REQUEST);
+        return;
+    };
+    res.status_code(StatusCode::OK);
+    res.headers_mut()
+        .insert("content-type", "application/dns-message".parse().unwrap());
+    let _ = res.write_body(resp);
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct HealthInfo {
       /// Service name.
@@ -2071,6 +2195,9 @@ pub fn create_router() -> Router {
     Router::new()
         // Health
         .push(Router::with_path("health").get(health))
+        .push(Router::with_path("metrics").get(metrics))
+        // DNS-over-HTTPS (RFC 8484), gated on [dns_tls] doh_enabled
+        .push(Router::with_path("dns-query").get(dns_query).post(dns_query))
         // Domain CRUD
         .push(
             Router::with_path("domains")

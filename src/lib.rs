@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod auth;
 pub mod dns;
+pub mod dnssec;
 pub mod email;
 pub mod runtime;
 pub mod send;

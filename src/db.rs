@@ -245,8 +245,69 @@ impl From<&Domain> for String {
     }
 }
 
+/// Normalize a DNS owner/zone name for storage and lookup: lowercased, no
+/// trailing dot. DNS names are case-insensitive (RFC 1035 §2.3.3), so every
+/// stored `Record.name` / `Zone.id` / `Domain.id` the DNS server matches on is
+/// kept in this canonical form; queries are normalized the same way before
+/// matching.
+pub fn normalize_dns_name(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The authoritative zone for a DNS name: apex plus SOA parameters. A `Zone`
+/// is the authoritative unit the DNS server answers from (longest-suffix
+/// match on the query name); `Domain` remains the provisioning unit for
+/// mailboxes. Zones are created alongside domains (seed/API) and carry the
+/// SOA values served in answers/authority sections.
 #[derive(Model)]
-#[unique(domain_id, record_type, value)]
+pub struct Zone {
+    #[key]
+    pub id: String,
+
+    /// Primary nameserver (SOA MNAME), e.g. `ns1.example.com`.
+    pub mname: String,
+    /// Responsible party (SOA RNAME), e.g. `hostmaster.example.com`.
+    pub rname: String,
+    pub serial: u32,
+    pub refresh: i32,
+    pub retry: i32,
+    pub expire: i32,
+    pub minimum: u32,
+    /// TTL for the SOA record itself.
+    pub ttl: u32,
+
+    #[auto]
+    pub created_at: jiff::Timestamp,
+    #[auto]
+    pub updated_at: jiff::Timestamp,
+
+    #[has_many]
+    pub records: Deferred<Vec<Record>>,
+}
+
+impl Zone {
+    /// Default SOA parameters for a freshly provisioned apex.
+    pub fn defaults_for(apex: &str) -> Self {
+        let apex = normalize_dns_name(apex);
+        Zone {
+            id: apex.clone(),
+            mname: format!("ns1.{apex}"),
+            rname: format!("hostmaster.{apex}"),
+            serial: 1,
+            refresh: 3600,
+            retry: 600,
+            expire: 604800,
+            minimum: 300,
+            ttl: 3600,
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
+            records: Deferred::default(),
+        }
+    }
+}
+
+#[derive(Model)]
+#[unique(name, record_type, value)]
 pub struct Record {
     #[key]
     #[auto]
@@ -254,6 +315,14 @@ pub struct Record {
 
     #[index]
     pub domain_id: String,
+    /// Owner name (FQDN, normalized). Defaults to `domain_id` for apex
+    /// records; subdomain records (e.g. `mail.example.com`) carry their own
+    /// owner name while `domain_id`/`zone_id` stay the provisioning/zone apex.
+    #[index]
+    pub name: String,
+    /// Zone apex this record belongs to (longest-suffix zone of `name`).
+    #[index]
+    pub zone_id: String,
     pub record_type: RecordType,
     pub value: String,
     pub ttl: u32,
@@ -265,11 +334,26 @@ pub struct Record {
 
     #[belongs_to]
     pub domain: Deferred<Domain>,
+    #[belongs_to]
+    pub zone: Deferred<Zone>,
+}
+
+/// The owner name to answer for: `name` when set (new rows), else the legacy
+/// `domain_id` fallback for rows created before the `name` column existed.
+pub fn record_owner_name(record: &Record) -> &str {
+    if record.name.is_empty() {
+        &record.domain_id
+    } else {
+        &record.name
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordDTO {
     pub domain_id: String,
+    /// Owner name (FQDN). Defaults to `domain_id` (the apex) when omitted.
+    #[serde(default)]
+    pub name: Option<String>,
 
     pub record_type: RecordType,
     pub value: String,
@@ -278,16 +362,24 @@ pub struct RecordDTO {
 
 impl From<RecordDTO> for Record {
     fn from(dto: RecordDTO) -> Self {
+        let name = dto
+            .name
+            .as_deref()
+            .map(normalize_dns_name)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| normalize_dns_name(&dto.domain_id));
         Record {
             id: 0, // This will be auto-generated
-            domain_id: dto.domain_id,
-
+            domain_id: normalize_dns_name(&dto.domain_id),
+            name,
+            zone_id: normalize_dns_name(&dto.domain_id),
             record_type: dto.record_type,
             value: dto.value,
             ttl: dto.ttl,
             created_at: jiff::Timestamp::now(),
             updated_at: jiff::Timestamp::now(),
             domain: Deferred::default(),
+            zone: Deferred::default(),
         }
     }
 }
@@ -298,8 +390,10 @@ impl From<&RecordDTO> for Record {
 }
 impl From<Record> for RecordDTO {
     fn from(record: Record) -> Self {
+        let name = record_owner_name(&record).to_string();
         RecordDTO {
             domain_id: record.domain_id,
+            name: Some(name),
 
             record_type: record.record_type,
             value: record.value,
@@ -311,6 +405,8 @@ impl From<&Record> for RecordDTO {
     fn from(value: &Record) -> Self {
         RecordDTO {
             domain_id: value.domain_id.clone(),
+            name: Some(record_owner_name(value).to_string()),
+
             record_type: value.record_type,
             value: value.value.clone(),
             ttl: value.ttl,
@@ -611,6 +707,7 @@ mod tests {
     fn record_dto_maps_to_record_with_zeroed_id() {
         let dto = RecordDTO {
             domain_id: "example.com".to_string(),
+            name: None,
             record_type: RecordType::A,
             value: "93.184.216.34".to_string(),
             ttl: 3600,
@@ -637,6 +734,7 @@ mod tests {
     fn record_dto_serde_roundtrips() {
         let dto = RecordDTO {
             domain_id: "example.com".to_string(),
+            name: None,
             record_type: RecordType::MX,
             value: "mail.example.com".to_string(),
             ttl: 60,
