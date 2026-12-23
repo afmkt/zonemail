@@ -112,8 +112,10 @@ RFC-7807-style error document, and list endpoints are paginated (`limit`/`offset
 
 ### Storage
 
-- **Toasty ORM over Turso/libSQL** (SQLite-compatible). Back it with a local
-  `turso:FILE` database or a remote `libsql://…?authToken=…` endpoint.
+- **Toasty ORM** over **Turso/libSQL** (SQLite-compatible) or **PostgreSQL** —
+  the backend is chosen from `database_url` by scheme: `turso:<path>` (or a
+  bare path) for a local file, `postgres://`/`postgresql://…` for PostgreSQL.
+  Remote `libsql://` URLs are not supported.
 - Schema is pushed automatically at boot and tolerates an existing database.
 - Concurrent writes (MVCC) are enabled so the outbound queue's per-claim write
   locks don't stall readers.
@@ -145,9 +147,11 @@ Set expectations so you can decide whether it covers your use case:
 - **No catch-all / wildcard mailboxes** — forwarding is configured per address.
 - **Limited DNS**: authoritative, UDP-only, no DNSSEC, and only `A`/`MX`/`TXT`/
   `PTR` responses are supported for now.
-- **No built-in rate limiting / CSRF / auth middleware** on the API surface —
-  protect the API and the (unauthenticated) SMTP port with your own
-  firewall/proxy if exposed.
+- **API authentication is enabled by default** (JWT bearer, default-deny;
+  `health`/`doc` stay public). Boot fails closed without key material and
+  roles; set `auth.enabled = false` explicitly only for local/dev use.
+  There is still **no built-in rate limiting / CSRF middleware** — protect
+  the (unauthenticated) SMTP port with your own firewall/proxy if exposed.
 
 ---
 
@@ -163,7 +167,8 @@ Set expectations so you can decide whether it covers your use case:
 - `src/db.rs` — data model (domains, records, mailboxes, messages, queue).
 - `src/services.rs` — start/stop control plane for the optional listeners.
 - `src/config.rs` — TOML + environment configuration loading.
-- `docs/DESIGN.md`, `docs/TEST.md` — architecture and testing notes.
+- `docs/DESIGN.md`, `docs/TEST.md`, `docs/DNS_ROADMAP.md` — architecture,
+  testing, and the DNS improvement roadmap.
 
 ## Getting Started
 
@@ -180,7 +185,10 @@ Set expectations so you can decide whether it covers your use case:
 
    ```bash
    docker build . -t zonemail
-   docker run --rm -p 8081:8081 --cap-add NET_BIND_SERVICE zonemail
+   # Auth is enabled by default: configure [auth] (key + roles) in a mounted
+   # zonemail.toml, or set ZONEMAIL__AUTH__ENABLED=false for local-only use.
+   docker run --rm -p 8081:8081 --cap-add NET_BIND_SERVICE \
+     -e ZONEMAIL__AUTH__ENABLED=false zonemail
    ```
 
    Override `ZONEMAIL__DNS`/`ZONEMAIL__SMTP` to use unprivileged ports.

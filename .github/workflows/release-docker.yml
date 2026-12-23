@@ -176,6 +176,7 @@ jobs:
           docker run -d --name zonemail-smoke -p 18081:8081 \
             -e ZONEMAIL__DNS=5353 \
             -e ZONEMAIL__SMTP=2525 \
+            -e ZONEMAIL__AUTH__ENABLED=false \
             "$IMAGE"
           for _ in $(seq 1 30); do
             body=$(curl -fsS "http://127.0.0.1:18081/health" || true)

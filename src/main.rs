@@ -47,7 +47,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let boot_mode = cfg.resolved_mode();
     // Capture the outbound transport posture (TLS + optional relay) before `cfg`
     // is moved into `Daemon::build`, so the delivery worker reflects it.
+    // `submission_port` (0 = unset) resolves to 25; a relay's own `port`
+    // still takes precedence inside the worker.
     let outbound_transport = cfg.outbound.clone();
+    let outbound_submission_port = outbound_transport.resolved_submission_port();
     let daemon = Daemon::build(cfg).await?;
     info!("Database initialized and seeded successfully.");
 
@@ -71,6 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 db.clone(),
                 OutboundWorkerConfig {
                     transport: outbound_transport.clone(),
+                    submission_port: outbound_submission_port,
                     ..Default::default()
                 },
             ))

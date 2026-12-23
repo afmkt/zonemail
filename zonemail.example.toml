@@ -31,8 +31,14 @@ api = 8081
 # daemon drives it independently.
 mode = "full"
 
-# Toasty/libsql (turso) data source. A local libsql file is the default;
-# point at a remote turso endpoint with a `libsql://...?authToken=...` URL.
+# Data source — the backend is chosen from the URL scheme:
+#   "turso:zonemail.db"                        — local Turso/libSQL file (default)
+#   "turso:/var/lib/zonemail.db"               — local file at an absolute path
+#   "zonemail.db"                              — bare path, same as turso:
+#   "postgres://user:pass@host:5432/zonemail"  — PostgreSQL
+#   "postgresql://user:pass@host:5432/zonemail"— PostgreSQL (same)
+# Remote `libsql://` URLs are NOT supported (no sync driver); use a local
+# `turso:` file or PostgreSQL.
 database_url = "turso:zonemail.db"
 
 # Domains this instance provisions.
@@ -56,16 +62,21 @@ mailboxes = []
 # ===========================================================================
 # HTTP API authentication & authorization (JWT / bearer).
 #
-# When `enabled = false` (the default) the API is fully open and the guard is a
-# pure pass-through - zero behaviour or latency change. Flip `enabled = true` to
-# require a valid bearer JWT on every governed route; `health` and `doc` stay
-# public so probes/docs remain reachable. Default-deny when enabled - there is no
-# opt-out. The model is config-only: zonemail is a *verifier*, not an authz
-# server, so roles are declared here and the upstream auth server mints tokens
-# that name one of these roles.
+# Auth is ENABLED BY DEFAULT: every governed route requires a valid bearer
+# JWT, and boot FAILS CLOSED if no key material or no roles are configured
+# (there is no silent open-API fallback). `health` and `doc` stay public so
+# probes/docs remain reachable. Default-deny when enabled. The model is
+# config-only: zonemail is a *verifier*, not an authz server, so roles are
+# declared here and the upstream auth server mints tokens that name one of
+# these roles.
+#
+# To run a fully open API for local/dev only, set explicitly:
+#   [auth]
+#   enabled = false
+# (or ZONEMAIL__AUTH__ENABLED=false). Never do this on a network-exposed API.
 #
 # auth = {
-#    enabled = false,
+#    enabled = true,
 #
 #     # Expected token claims. Leave unset to skip the check.
 #    issuer = "https://janux.example.com",

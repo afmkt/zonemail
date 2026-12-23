@@ -67,6 +67,7 @@ toasty = { version = "0.10", features = ["turso", "postgresql", "jiff"] }
     toasty-core = "0.10"
 jiff = { version = "0.2", features = ["serde"] }
 toasty-driver-turso = "0.10"
+toasty-driver-postgresql = "0.10"
 turso = "0.7"
 tracing = "0.1"
 tracing-subscriber = "0.3"

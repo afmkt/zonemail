@@ -68,6 +68,8 @@ pub enum AuthError {
 pub enum AuthBuildError {
      #[error("`auth.enabled = true` but no verification key material is configured")]
     NoKeyMaterial,
+    #[error("`auth.enabled = true` but no roles are configured (define at least one `[auth.roles.*]`; every request would otherwise be denied)")]
+    NoRoles,
      #[error("a configured algorithm `{0}` is unknown (expected e.g. `HS256`, `RS256`, `ES256`)")]
     UnknownAlgorithm(String),
      #[error("could not parse the inline JWKS set: {0}")]
@@ -211,6 +213,11 @@ impl AuthService {
             }
             let algorithms = build_algorithms(&cfg.keys)?;
         let key_material = build_key_material(cfg, &algorithms)?;
+        // Fail closed at boot instead of running a verifier that can never
+        // grant anything: with no roles, every governed request would 403.
+        if cfg.roles.is_empty() {
+            return Err(AuthBuildError::NoRoles);
+        }
 
            // Spawn a background refresh for remote/issuer key sets. For an inline
            // JWKS set this is a no-op.
@@ -586,13 +593,36 @@ mod tests {
 
         #[test]
     fn disabled_config_builds_without_secret() {
-             // Regression: the image starts with no auth config, so a default
-             // `secret` kind must not require a secret while auth is disabled.
-            let cfg = AuthConfig::default();
+             // An explicitly disabled config must not require a secret, even
+             // though auth is enabled by default.
+            let mut cfg = AuthConfig::default();
+            cfg.enabled = false;
             let svc = AuthService::build(&cfg)
                          .expect("disabled auth must build without any secret");
             assert!(!svc.is_enabled());
      }
+
+        #[test]
+    fn enabled_default_config_fails_closed_without_key_material() {
+             // Auth is enabled by default, so a bare `AuthConfig::default()`
+             // (no secret, no roles) must fail to build rather than silently
+             // run an open API.
+            let cfg = AuthConfig::default();
+            assert!(cfg.enabled);
+            assert!(AuthService::build(&cfg).is_err());
+        }
+
+        #[test]
+    fn enabled_config_without_roles_fails_closed() {
+            let mut cfg = AuthConfig::default();
+            cfg.enabled = true;
+            cfg.keys.secret = Some("a-long-enough-secret-value".to_string());
+            // Key material present, but no roles: still fail closed.
+            assert!(matches!(
+                AuthService::build(&cfg),
+                Err(AuthBuildError::NoRoles)
+            ));
+        }
 
         #[test]
         fn secret_env_resolves_from_environment() {
@@ -602,6 +632,10 @@ mod tests {
             cfg.enabled = true;
             cfg.keys.kind = KeysKind::Secret;
             cfg.keys.secret_env = Some("ZONEMAIL_TEST_SECRET_ENV_OK".to_string());
+            cfg.roles.insert(
+                "admin".into(),
+                crate::config::RoleConfig { grants: vec!["*".to_string()], extends: vec![] },
+            );
             let res = AuthService::build(&cfg);
             unsafe { std::env::remove_var("ZONEMAIL_TEST_SECRET_ENV_OK") };
             assert!(res.is_ok(), "a set secret_env variable must resolve");

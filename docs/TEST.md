@@ -50,8 +50,8 @@ docker run -d --name mailpit -p 1025:1025 -p 8025:8025 axllent/mailpit
 ```
 
 * **Outbound target**: point the delivery at `127.0.0.1:1025` (unencrypted, no
-    auth). In dev you can force this by adding `submission_port = 1025`
-    (`OutboundWorkerConfig::with_submission_port(1025)`).
+    auth) with `[outbound] submission_port = 1025` in `zonemail.toml`
+    (or `ZONEMAIL__OUTBOUND__SUBMISSION_PORT=1025`).
 * **Inspection UI**: open `http://localhost:8025`.
 
 > Zonemail does real MX lookup against the recipient's domain by default; the
@@ -213,9 +213,10 @@ A service that isn't configured (e.g. `Smtps` with no `smtps_port`) is dormant.
 
 ## Quick Troubleshooting Checklist
 
-* **Auth blocks your `curl`**: with `auth.enabled = true` every governed route
-    needs a bearer token (`health` + `/doc` stay open). Disable it by removing
-    the `[auth]` table for local work.
+* **Auth blocks your `curl`**: auth is enabled by default, so every governed
+    route needs a bearer token (`health` + `/doc` stay open). For local work,
+    disable it explicitly: `[auth] enabled = false` in `zonemail.toml`, or
+    `ZONEMAIL__AUTH__ENABLED=false`.
 * **Connection refused on `:2525` / `:5353`**: confirm you're binding to
     `127.0.0.1` (or that a firewall allows loopback) and that the service is
     `Running` (`GET /services`) — it is dormant if its `BootMode` omits it.

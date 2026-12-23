@@ -82,6 +82,8 @@ if [[ "$E2E_SKIP_START" != "1" ]]; then
       # Config env overrides use a DOUBLE-underscore separator, so each is
       # ZONEMAIL__<FIELD>. (Confirmed by the daemon's config loader.)
      REL_BIN="$PWD/target/release/zonemail"
+      # Auth is enabled by default; this harness is local-only, so
+      # explicitly opt out for the smoke test.
       (
           cd "$DB_DIR"
           exec env \
@@ -89,6 +91,7 @@ if [[ "$E2E_SKIP_START" != "1" ]]; then
                ZONEMAIL__API="$API_PORT" \
                ZONEMAIL__DNS="$DNS_PORT" \
                ZONEMAIL__SMTP="$SMTP_PORT" \
+               ZONEMAIL__AUTH__ENABLED=false \
                  "$REL_BIN"
       ) &
      SERVER_PID=$!

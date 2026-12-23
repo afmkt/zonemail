@@ -132,20 +132,23 @@ impl Config {
 // ===========================================================================
 // API authentication & authorization
 //
-// When `auth.enabled` is `true`, every request to the HTTP API must carry a JWT
-// whose signature verifies against the configured key material AND whose role
-// claim is allowed by the configured role->permission policy. When `enabled` is
-// `false` (the default) the API is open, exactly as before this feature.
+// When `auth.enabled` is `true` (the default), every request to the HTTP API
+// must carry a JWT whose signature verifies against the configured key
+// material AND whose role claim is allowed by the configured role->permission
+// policy. Boot fails closed when enabled without key material or roles.
+// Set `enabled = false` explicitly to run an open API (local/dev only).
 // ===========================================================================
 
 /// Top-level authentication/authorization configuration. Every field is
-/// `#[serde(default)]` so an existing `zonemail.toml` (with no `[auth]` table)
-/// keeps working: auth is simply disabled and the API stays open.
+/// `#[serde(default)]`; a config with no `[auth]` table is therefore
+/// *enabled* (with no key material), and boot fails closed until a key and
+/// at least one role are configured — see `AuthService::build`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthConfig {
-      /// Master switch. `false` (default) => the API is open; the guard is a pure
-      /// pass-through that never touches the request.
+      /// Master switch. `true` (default) => every governed route requires a
+      /// valid bearer JWT; `false` => the guard is a pure pass-through and the
+      /// API is fully open. Only set `false` for local/dev use.
     pub enabled: bool,
 
       /// Expected `iss` claim. When set, tokens whose issuer differs are rejected.
@@ -196,7 +199,7 @@ fn deserialize_audience<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error
 impl Default for AuthConfig {
     fn default() -> Self {
         AuthConfig {
-            enabled: false,
+            enabled: true,
             issuer: None,
             audience: Vec::new(),
             clock_skew_secs: 30,
@@ -644,6 +647,12 @@ pub struct OutboundTransport {
        /// TLS posture of the outbound connection. `plain` keeps it clear-text.
        #[serde(default)]
     pub tls: OutboundTlsMode,
+      /// Port dialed on a recipient MX host (or on a relay whose `port` is 0).
+      /// `0` (the default) means "unset" and the worker falls back to 25.
+      /// Set e.g. `587` for STARTTLS submission or `465` for SMTPS; a relay's
+      /// own `port`, when non-zero, still wins over this.
+      #[serde(default)]
+    pub submission_port: u16,
        /// Route everything through one fixed upstream relay instead of
        /// per-recipient MX lookup. `None` (default) ⇒ MX-to-MX, the historical
        /// path.
@@ -665,6 +674,12 @@ impl OutboundTransport {
     pub fn relay_configured(&self) -> bool {
       self.relay.as_ref().is_some_and(OutboundRelay::is_configured)
        }
+
+      /// The port the worker should dial when no relay `port` overrides it:
+      /// the configured `submission_port`, or 25 when it is unset (0).
+    pub fn resolved_submission_port(&self) -> u16 {
+        if self.submission_port == 0 { 25 } else { self.submission_port }
+    }
 }
 
 // ===========================================================================
@@ -798,11 +813,27 @@ mod tests {
         }
 
         #[test]
-    fn auth_section_defaults_to_disabled() {
-           // A config with no `[auth]` table yields a disabled, no-op auth layer.
+    fn auth_section_defaults_to_enabled() {
+           // A config with no `[auth]` table is enabled by default (fail-closed:
+           // boot then requires key material + at least one role).
         let cfg: Config = serde_json::from_str("{}").expect("defaults");
-        assert!(!cfg.auth.enabled, "auth must be disabled by default");
+        assert!(cfg.auth.enabled, "auth must be enabled by default");
         assert!(cfg.auth.roles.is_empty());
+          }
+
+        #[test]
+    fn outbound_submission_port_parses_and_resolves() {
+        // Unset (0) resolves to the historical MX port 25.
+        let cfg: Config = serde_json::from_str(r#"{}"#).expect("defaults");
+        assert_eq!(cfg.outbound.submission_port, 0);
+        assert_eq!(cfg.outbound.resolved_submission_port(), 25);
+        // An explicit port is honoured.
+        let cfg: Config =
+            serde_json::from_str(r#"{ "outbound": { "submission_port": 587 } }"#).expect("parse");
+        assert_eq!(cfg.outbound.resolved_submission_port(), 587);
+        let cfg: Config =
+            serde_json::from_str(r#"{ "outbound": { "submission_port": 465 } }"#).expect("parse");
+        assert_eq!(cfg.outbound.resolved_submission_port(), 465);
           }
 
         #[test]

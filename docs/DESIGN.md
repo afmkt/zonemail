@@ -45,23 +45,24 @@ SMTP also live in-process as controllable listeners.
 * **Purpose**: A JSON HTTP API (built on `salvo`) that dynamically provisions
     domains, mailboxes, and DNS records, controls the service listeners, and
     reads/writes stored mail.
-* **Storage**: `toasty` (a thin async ORM over `toasty-driver-turso`) — an
-    SQLite-compatible store. The default `database_url` is a local libsql file
-    (`turso:zonemail.db`); point it at a remote Turso endpoint with a
-    `libsql://…?authToken=…` URL to share state across replicas.
+* **Storage**: `toasty` — backend chosen by `database_url` scheme: a local
+    Turso/libSQL file (`turso:zonemail.db`, the default) or PostgreSQL
+    (`postgres://`/`postgresql://`). Remote `libsql://` is not supported.
 * **Control plane**: The API is itself a *service* (see §4). The same router is
     either bound to a port by the `ServiceManager` or mounted by an embedding
     host via `Daemon::routes()` when `BootMode` omits `Api`.
-* **Authz**: The router is gated by a default-open `AuthGuard` (§5). Every
+* **Authz**: The router is gated by an enabled-by-default `AuthGuard` (§5). Every
     endpoint wraps its payload in a uniform success/error envelope.
 
 ### B. Custom DNS Server (`hickory-proto` + `tokio`)
 
 * **Purpose**: A lightweight authoritative UDP DNS server for the instance's
     provisioned domains.
-* **Functionality**: Answers `A`, `AAAA`, `MX`, `TXT`, and `PTR` queries by
-    looking the name up in the database. It is authoritative (no recursion, no
-    DNSSEC, UDP-only) and is itself a controllable `Service::Dns`.
+* **Functionality**: Answers `A`, `MX`, `TXT`, and `PTR` queries by
+    looking the name up in the database (other stored types are accepted by
+    the API but not yet serialized — see `docs/DNS_ROADMAP.md` Phase 0/1).
+    It is authoritative (no recursion, no DNSSEC, UDP-only) and is itself a
+    controllable `Service::Dns`.
 * **TLS**: The DNS listener is not TLS-wrapped.
 
 ### C. Inbound Mail Server (`smtpd` + `tokio`)
@@ -174,10 +175,11 @@ runtime owns independently.
 
 ## 5. Authentication & Authorization
 
-The API router is wrapped by a default-open `AuthGuard` (`src/auth`):
+The API router is wrapped by an enabled-by-default `AuthGuard` (`src/auth`):
 
-* When `auth.enabled = false` (the default) the guard is a pure pass-through —
-    zero behaviour or latency change, and no secret is required.
+* Auth is **enabled by default**: `AuthService::build` fails closed at boot
+    when key material or roles are missing. `auth.enabled = false` (explicit)
+    makes the guard a pure pass-through — local/dev only.
 * When enabled, every governed route requires a valid bearer token; `health` and
     the `/doc` routes stay public. The instance is a **verifier**, not an authz
     server: roles, grants, and the verification key material are declared in the

@@ -7845,6 +7845,7 @@ dependencies = [
  "toasty",
  "toasty-cli",
  "toasty-core",
+ "toasty-driver-postgresql",
  "toasty-driver-turso",
  "tokio",
  "tokio-native-tls",
