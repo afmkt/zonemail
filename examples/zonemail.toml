@@ -1,0 +1,118 @@
+# ---------------------------------------------------------------------------
+# Zonemail configuration for the janux integration demo.
+# Bind-mounted read-only at /app/zonemail.toml (zonemail's working directory).
+#
+# Field reference: ../zonemail.example.toml (annotated templates for every
+# table) and ../docs/JANUX_INTEGRATION.md §6.1/§6.3 (the janux seam this
+# config wires up).
+# ---------------------------------------------------------------------------
+
+# The FULL stack: API + inbound SMTP + authoritative DNS. Ports 25/53 are
+# privileged (the image runs non-root), so the demo moves them to unprivileged
+# ones. No --cap-add NET_BIND_SERVICE needed. DNS uses 5354 rather than
+# docs/TEST.md's 5353: 5353 is mDNS (Bonjour/avahi) on macOS and Linux hosts,
+# so publishing it collides; SMTP 2525 follows the TEST.md convention.
+mode = "full"
+api = 8081
+smtp = 2525
+dns = 5354
+
+# The turso database lives under the zonemail_data volume mounted at /app/data.
+# A BARE PATH (no `turso:` scheme) is deliberate: it routes through the driver's
+# plain file-open in every build. `turso:`-prefixed URLs only strip the scheme
+# in newer builds — the currently published ghcr image (Oct 2026) treats the
+# whole string as the filename, so `turso:/app/data/zonemail.db` fails with
+# "entity not found" (a missing `turso:/app/...` parent directory).
+database_url = "/app/data/zonemail.db"
+
+# Seed the demo mail domain, the sender address janux's [seed.zonemail]
+# `from` uses (POST /mail rejects an unprovisioned sender with 409), and a
+# few apex DNS records so the DNS listener has something to answer with.
+# (Apex-only records without a `name` field: the published image answers DNS
+# straight from the records table — no zone model — so seeded records are
+# what makes `dig` work; newer builds serve the same records under the full
+# zone model, SOA/NS included.)
+# Seeding follows the default `on_conflict = "warning"`: existing rows win and
+# config drift is logged at boot; set `on_conflict = "update"` to make this
+# file authoritative for declared fields (a mailbox's forward_to, a record's ttl).
+domains = ["example.com"]
+mailboxes = ["noreply@example.com"]
+records = [
+  { domain_id = "example.com", record_type = "MX", value = "10 mail.example.com", ttl = 300 },
+  { domain_id = "example.com", record_type = "TXT", value = "v=spf1 -all", ttl = 300 },
+  { domain_id = "example.com", record_type = "A", value = "192.0.2.1", ttl = 300 },
+]
+
+# EVERY outbound send is relayed to Mailpit instead of doing real MX lookups,
+# so demo mail (janux magic links, curl sends from the README) lands in the web
+# inbox at http://localhost:8025 and never leaves the machine.
+[outbound]
+tls = "plain"
+
+[outbound.relay]
+host = "mailpit" # the compose service; plain SMTP on 1025, no credentials
+port = 1025
+
+# ---------------------------------------------------------------------------
+# API auth: janux-minted JWTs, verified OFFLINE against janux's JWKS. There is
+# no per-request dependency on janux - a janux outage does not take the API
+# down until the cached key set goes stale (fail_closed below). Enabled by
+# default and fail-closed at boot: no key material or no roles => zonemail
+# refuses to start rather than serving an open API.
+# ---------------------------------------------------------------------------
+[auth]
+enabled = true
+# Byte-for-byte equal to the issuer janux derives for the tenant origin
+# (scheme://host:port as clients reach it). Change the compose alias/port and
+# this must change with it - and so must the seeded api-key issuers in
+# config/janux.toml.
+issuer = "http://auth.local:8080"
+# janux emits roles as a TOP-LEVEL string array (its Claim struct is a serde
+# flatten); role_claims reads it as-is. A bare string, an array, or a dotted
+# path all work.
+role_claims = ["roles"]
+# PINNED, not omitted: janux stamps aud = the tenant domain ("auth.local")
+# on every session/API-key token, and jsonwebtoken 11 validates `aud` by
+# default (validate_aud: true) — on the published image an omitted audience
+# 401s every token that carries one. Never use zonemail's example value
+# "zonemail-api" here: janux never emits it (JANUX_INTEGRATION.md §5.2).
+audience = ["auth.local"]
+# health/doc/metrics stay public by default.
+
+[auth.keys]
+# OIDC discovery: fetch http://auth.local:8080/.well-known/openid-configuration
+# -> jwks_uri -> JWKS, cached and background-refreshed (300s defaults). The
+# `auth.local` alias resolves to the janux container on the compose network,
+# and janux serves the tenant-scoped JWKS by request Host. `jwks_remote`
+# pointed straight at /.well-known/jwks.json would be equivalent.
+kind = "issuer"
+issuer = "http://auth.local:8080"
+# janux signs RS256 with per-tenant keys (rotating `kid`s). The JWKS kinds
+# default to RS256/ES256 - pinning anyway, per the integration doc. The header
+# alg is checked against this allow-list BEFORE any key is touched (blocks
+# alg=none and HS<->RS confusion).
+algorithms = ["RS256"]
+# Unreachable key source + empty cache => 401 (not open). Default true.
+fail_closed = true
+
+# ---------------------------------------------------------------------------
+# Role grants, NAME-MATCHED against the values in janux tokens' `roles` claim
+# (case-insensitive). Grant grammar: "*" | "res:*" | "*:verb" | "res:verb"
+# over resources domains/mailboxes/records/mail/services/messages and verbs
+# read/write/delete. Unknown roles are denied (default-deny), so a role janux
+# never mints is useless here - and a grant here only matters if janux users
+# hold the matching role name (see config/janux.toml).
+# ---------------------------------------------------------------------------
+[auth.roles.zonemail-admin]
+grants = ["*"]
+
+[auth.roles.zonemail-operator]
+grants = ["mailboxes:*", "domains:read", "records:read", "*:read"]
+
+[auth.roles.zonemail-viewer]
+grants = ["domains:read", "records:read", "mailboxes:read", "messages:read"]
+
+# Least privilege for the mail path: may enqueue mail, cannot read message
+# history or provision anything. Held by the seeded `zonemail-mailer` user.
+[auth.roles.zonemail-mailer]
+grants = ["mail:write"]

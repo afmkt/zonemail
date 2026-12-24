@@ -122,8 +122,10 @@ RFC-7807-style error document, and list endpoints are paginated (`limit`/`offset
   `"warning"` (default) leaves existing rows untouched and logs config drift
   at boot; `"update"` makes the file authoritative and overwrites declared
   fields (a mailbox's `forward_to`, a record's `ttl`). Seeding never deletes.
-- **Boot modes** (`full` = API+SMTP+DNS by default, plus `api`, `smtp`, `dns`, `off`)
-  select which optional listeners start.
+- **Boot modes** select which listeners start: `email` = API + inbound
+  SMTP(+SMTPS), `dns` = API + DNS, `full` = all three (the default when
+  `mode` is unset), `off` = none (embedding). The API listener rides along
+  in every mode except `off`; `smtp` is still accepted as an alias for `email`.
 
 ### Storage
 

@@ -18,7 +18,7 @@
 //!
 //! // (B) Embed: no API listener — mount the routes into your own Salvo router.
 //! let host = your_router().hoop(daemon.routes());
-//! daemon.boot(zonemail::services::BootMode::Smtp); // inbound only, API off
+//! daemon.boot(zonemail::services::BootMode::Email); // inbound email (+ the API listener)
 //! ```
 use salvo::prelude::*;
 use salvo::affix_state;

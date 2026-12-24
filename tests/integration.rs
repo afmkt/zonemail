@@ -234,7 +234,7 @@ async fn service_start_stop_is_idempotent_through_router() {
 async fn service_mode_switches_all_listeners() {
      let service = service_api_service().await;
 
-        // DNS-only shuts anything else down; here SMTP must be Idle and DNS Running.
+        // DNS mode = API + DNS: SMTP must be Idle and DNS Running (the API stays up).
      let mut res =
         TestClient::post("http://localhost/services/mode")
           .json(&serde_json::json!({ "mode": "dns" }))

@@ -19,11 +19,12 @@ smtp = 25
 api = 8081
 
 # Which controllable listeners to start at boot. One of:
-#     "full"   - API + SMTP + DNS (default; the historical always-on behaviour)
-#     "api"    - API only
-#     "smtp"   - inbound SMTP only
-#     "dns"    - DNS only
+#     "full"   - API + SMTP (+ SMTPS if configured) + DNS (the default)
+#     "email"  - API + inbound email (SMTP, + SMTPS if configured; "smtp" accepted as alias)
+#     "dns"    - API + authoritative DNS
 #     "off"    - no controllable listener (mount the routes via Daemon::routes)
+#
+# The API listener rides along in every mode except "off".
 #
 # This is only the *startup* mode. At runtime the API can start/stop a service
 # (`POST /services/{service}/start|stop`) or switch modes (`POST /services/mode`).

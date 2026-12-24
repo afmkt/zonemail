@@ -1,0 +1,115 @@
+# ---------------------------------------------------------------------------
+# Zonemail <-> Janux integration demo
+# ---------------------------------------------------------------------------
+# Three services on one Docker network:
+#
+#   janux    - the auth server (OIDC IdP). Seeds one tenant ("auth.local")
+#              with demo users and two machine API keys (an operator and a
+#              mailer). The service carries the network alias `auth.local`,
+#              which is the issuer origin every token is signed with and the
+#              host zonemail fetches JWKS from.
+#   zonemail - the mail stack, FULL: API :8081 + inbound SMTP :2525 +
+#              authoritative DNS :5354 (unprivileged ports; :5353 is mDNS on
+#              hosts). Verifies janux-issued JWTs against janux's JWKS
+#              (`[auth.keys] kind = "issuer"` discovery) and relays ALL
+#              outbound mail to mailpit instead of resolving real MX hosts.
+#   mailpit  - SMTP sink + web inbox at http://localhost:8025, so the demo's
+#              mail never leaves the machine.
+#
+# What this demonstrates (see ../docs/JANUX_INTEGRATION.md):
+#   * Lane A1 - the zonemail API gated by janux JWTs: offline RS256
+#     verification against janux's JWKS, role name-mapping (janux `roles`
+#     claim <-> zonemail `[auth.roles.*]` grants), least privilege between a
+#     mailer key and an operator key.
+#   * Lane B wiring - janux's mail backend is zonemail (`POST /mail` with the
+#     seeded mailer API key); zonemail's outbound is relayed to mailpit.
+#
+# Quick start (full walkthrough in README.md):
+#   docker compose up -d
+#   docker compose logs janux | grep "seeded api key"
+#
+# Images are pull-only from ghcr.io/afmkt/* — nothing is built locally.
+
+name: zonemail-janux-demo
+
+services:
+  janux:
+    image: ghcr.io/afmkt/janux:latest
+    restart: unless-stopped
+    environment:
+      # janux reads its config from a path inside the mounted config/
+      # DIRECTORY (a directory mount, not a single-file bind: a missing file
+      # would otherwise turn into an empty dir that hides a real config).
+      JANUX_CONFIG_FILE: /app/config/janux.toml
+    volumes:
+      - ./config:/app/config:ro
+      - janux_data:/app/data # tenant DBs, signing keys, revocation store
+    healthcheck:
+      # 503 until server state is injected and the data dir is present, so a
+      # broken volume reads unhealthy instead of "serving".
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/v1/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    ports:
+      - "8080:8080"
+    networks:
+      default:
+        aliases:
+          # The tenant domain IS the alias: requests to http://auth.local:8080
+          # carry Host: auth.local:8080, janux resolves the tenant from it and
+          # derives the issuer http://auth.local:8080 - byte-for-byte what
+          # zonemail's [auth] issuer and the seeded api-key issuers declare.
+          # (Host-side browsing needs an /etc/hosts entry - see README.md.)
+          - auth.local
+
+  zonemail:
+    image: ghcr.io/afmkt/zonemail:latest
+    restart: unless-stopped
+    volumes:
+      # zonemail loads ./zonemail.toml from its working directory (/app).
+      - ./zonemail.toml:/app/zonemail.toml:ro
+      - zonemail_data:/app/data # the turso database lives under /app/data
+    healthcheck:
+      # The image bakes this HEALTHCHECK in; restated for depends_on clarity.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    ports:
+      - "8081:8081"     # REST API (health probe; janux-JWT-gated)
+      - "2525:2525"     # inbound SMTP (unprivileged; :25 would need cap-add)
+      - "5354:5354"     # DNS over TCP
+      - "5354:5354/udp" # DNS over UDP (NOT 5353 — that's mDNS on macOS/Linux hosts)
+    depends_on:
+      janux:
+        # Deterministic first boot: janux seeds + serves JWKS before
+        # zonemail starts pulling keys (zonemail would retry on demand, but
+        # why make the first curl 401).
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    networks:
+      - default
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "8025:8025" # web inbox UI
+      # SMTP (1025) is deliberately NOT published: only zonemail talks to it,
+      # over the compose network as mailpit:1025.
+    networks:
+      - default
+
+networks:
+  default:
+    driver: bridge
+
+# Named volumes are per-project (name: zonemail-janux-demo) so they don't
+# collide with other compose projects on the same host.
+volumes:
+  janux_data:
+  zonemail_data:

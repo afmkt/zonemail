@@ -2054,7 +2054,9 @@ pub struct HealthInfo {
 /// Body for switching the optional servers between boot modes.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SetModeBody {
-        /// `full` (SMTP+DNS, the default), `smtp`, `dns`, or `api-only`.
+        /// `full` (default: API + email + DNS), `email` (API + inbound email),
+        /// `dns` (API + DNS), or `off` (no controllable listeners). `smtp` is
+        /// accepted as a legacy alias for `email`.
     pub mode: BootMode,
 }
 
@@ -2904,7 +2906,7 @@ mod tests {
     async fn service_mode_switches_all_services() {
         let service = service_api_service().await;
 
-              // Switch to DNS-only, leaving SMTP stopped.
+              // Switch to DNS mode (API + DNS), leaving SMTP stopped.
         let mut res =
              TestClient::post("http://localhost/services/mode")
                             .json(&serde_json::json!({ "mode": "dns" }))

@@ -107,15 +107,16 @@ pub enum Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum BootMode {
-    /// All three controllable listeners: API + inbound SMTP + DNS. (Default — the
-    /// historical "everything on" behaviour, now including the API as a service.)
+    /// All listeners: API + inbound SMTP (+SMTPS when configured) + DNS. The
+    /// default when `mode` is unset — the historical always-on behaviour.
     #[default]
     Full,
-    /// API only.
-    Api,
-    /// Inbound SMTP only.
-    Smtp,
-    /// DNS only.
+    /// API + the inbound email listeners: SMTP, plus SMTPS when configured.
+    /// (`smtp` is accepted as a legacy alias — the old SMTP-only mode no longer
+    /// exists; the API listener rides along in every mode except `Off`.)
+    #[serde(alias = "smtp")]
+    Email,
+    /// API + the authoritative DNS listener.
     Dns,
     /// No controllable listener (the API off too) — the embedding shape: mount the
     /// routes via [`Daemon::routes`](crate::runtime::Daemon::routes) and/or leave
@@ -133,13 +134,14 @@ impl BootMode {
                 set.insert(Service::Smtp);
                 set.insert(Service::Dns);
             }
-            BootMode::Api => {
+            // Every mode except Off carries the API listener; the mode names
+            // pick the email/DNS group.
+            BootMode::Email => {
                 set.insert(Service::Api);
-            }
-            BootMode::Smtp => {
                 set.insert(Service::Smtp);
             }
             BootMode::Dns => {
+                set.insert(Service::Api);
                 set.insert(Service::Dns);
             }
             BootMode::Off => {}
@@ -521,11 +523,30 @@ mod tests {
             BootMode::Full.services(),
             HashSet::from([Service::Api, Service::Smtp, Service::Dns])
         );
-        assert_eq!(BootMode::Api.services(), HashSet::from([Service::Api]));
-        assert_eq!(BootMode::Smtp.services(), HashSet::from([Service::Smtp]));
-        assert_eq!(BootMode::Dns.services(), HashSet::from([Service::Dns]));
+        // Every mode except Off carries the API listener; the mode names pick
+        // the email/DNS group.
+        assert_eq!(
+            BootMode::Email.services(),
+            HashSet::from([Service::Api, Service::Smtp])
+        );
+        assert_eq!(
+            BootMode::Dns.services(),
+            HashSet::from([Service::Api, Service::Dns])
+        );
         assert!(BootMode::Off.services().is_empty());
         assert_eq!(BootMode::default(), BootMode::Full);
+    }
+
+    #[test]
+    fn boot_mode_serde_names_and_legacy_alias() {
+        assert_eq!(serde_json::from_str::<BootMode>("\"email\"").unwrap(), BootMode::Email);
+        // The legacy single-listener name resolves to the email group.
+        assert_eq!(serde_json::from_str::<BootMode>("\"smtp\"").unwrap(), BootMode::Email);
+        assert_eq!(serde_json::from_str::<BootMode>("\"dns\"").unwrap(), BootMode::Dns);
+        assert_eq!(serde_json::from_str::<BootMode>("\"full\"").unwrap(), BootMode::Full);
+        assert_eq!(serde_json::from_str::<BootMode>("\"off\"").unwrap(), BootMode::Off);
+        // The API-only mode is gone — a config saying `api` fails loudly at boot.
+        assert!(serde_json::from_str::<BootMode>("\"api\"").is_err());
     }
 
     #[test]
@@ -577,7 +598,8 @@ mod tests {
         assert_eq!(mgr.status_of(Service::Dns), Status::Running);
 
         let reports = mgr.apply_mode(BootMode::Dns);
-        assert_eq!(mgr.status_of(Service::Api), Status::Idle);
+        // Dns mode = API + DNS: the API listener stays up, SMTP is stopped.
+        assert_eq!(mgr.status_of(Service::Api), Status::Running);
         assert_eq!(mgr.status_of(Service::Smtp), Status::Idle);
         assert_eq!(mgr.status_of(Service::Dns), Status::Running);
         assert_eq!(reports.len(), 4);

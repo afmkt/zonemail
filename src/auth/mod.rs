@@ -315,9 +315,16 @@ impl AuthService {
             let iss_owned = iss.to_string();
             validation.set_issuer(&[iss_owned]);
              }
-        if !self.audience.is_empty() {
+        if self.audience.is_empty() {
+            // jsonwebtoken 11 defaults `validate_aud` to TRUE: with no expected
+            // audience set, ANY token carrying an `aud` claim is rejected.
+            // Omitting `audience` in config must mean "do not check aud" —
+            // otherwise every token from an issuer that stamps `aud` (janux
+            // sets it to the tenant domain on sessions and API keys) 401s here.
+            validation.validate_aud = false;
+        } else {
             validation.set_audience(&self.audience);
-             }
+        }
 
         let data = jsonwebtoken::decode(token, &key, &validation)?;
         Ok(VerifiedClaims::extract(
@@ -590,6 +597,28 @@ mod tests {
         assert_eq!(verified.subject.as_deref(), Some("alice"));
         assert_eq!(verified.roles, vec!["admin", "ops"]);
           }
+
+        #[tokio::test]
+    async fn omitted_audience_does_not_reject_tokens_carrying_aud() {
+        // jsonwebtoken 11 defaults `validate_aud` to true: with no expected
+        // audience configured, any token carrying an `aud` claim fails.
+        // Omitting `audience` must mean "no aud check" — janux stamps
+        // `aud` = tenant domain on every session/API-key token, so the old
+        // behavior 401'd all of them whenever `audience` was left out.
+        let mut cfg = permissive_config();
+        cfg.keys.secret = Some("s3cr3t-value!!".to_string());
+        cfg.audience.clear();
+        let svc = AuthService::build(&cfg).unwrap();
+
+        let claims = r#"{"sub":"x","role":"admin","iss":"https://janux.example/auth",
+                       "aud":"auth.local","exp":9999999999}"#;
+        let token = hs256(b"s3cr3t-value!!", claims, None, None, None);
+        let verified = svc
+            .verify(&token)
+            .await
+            .expect("token with aud must verify when audience is omitted");
+        assert_eq!(verified.subject.as_deref(), Some("x"));
+    }
 
         #[test]
     fn disabled_config_builds_without_secret() {

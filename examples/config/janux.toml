@@ -1,0 +1,107 @@
+# ---------------------------------------------------------------------------
+# Janux configuration for the zonemail integration demo.
+#
+# Field reference: janux's own docs (../janux/docs/config.md,
+# examples/janux.example.toml) and zonemail's docs/JANUX_INTEGRATION.md
+# (the seam this stack wires up: Lane A1 token verification, Lane B mail).
+# ---------------------------------------------------------------------------
+
+data_dir = "./data"
+
+# Seed policy (the `on_conflict` flag): "update" makes this file authoritative
+# across restarts - handy for a demo you tweak and re-run. The default
+# "warning" leaves existing rows untouched and logs drift at boot.
+on_conflict = "update"
+
+# DEMO-ONLY at-rest encryption key (a published placeholder from janux's own
+# examples). Replace it for anything real: `openssl rand -hex 32`.
+encryption_key = "1234567812345678123456781234567812345678123456781234567812345678"
+
+# No reverse proxy in this stack, so forwarded headers are NOT trusted
+# (default): the issuer/scheme are derived from the real request Host, and
+# X-Forwarded-* cannot steer anything.
+
+[bind]
+address = "0.0.0.0"
+port = 8080
+
+# ---------------------------------------------------------------------------
+# One tenant. `auth.local` is BOTH the seeded domain and the compose network
+# alias of the janux service - so http://auth.local:8080 resolves the tenant
+# from the Host header, and the issuer janux derives (and stamps into every
+# token) is exactly http://auth.local:8080: the byte-for-byte value zonemail's
+# `[auth] issuer` and the seeded api keys below declare.
+# ---------------------------------------------------------------------------
+[[seed]]
+name = "zonemail-demo"
+
+domains = [{ id = "auth.local", cors = [] }]
+
+# Declared before users so user / api-key role references resolve. The
+# `zonemail-*` names are what zonemail's [auth.roles.*] table name-matches
+# against the token's `roles` claim.
+roles = ["root", "admin", "user", "zonemail-admin", "zonemail-operator", "zonemail-mailer"]
+
+users = [
+  { external_id = "root", roles = ["root"], active = true, email = "root@example.com" },
+  { external_id = "admin", roles = ["admin", "zonemail-operator"], active = true, email = "admin@example.com" },
+  # Dedicated machine user for the mail path - holds ONLY the mailer role
+  # (least privilege; janux enforces subset-of-owner when minting keys).
+  { external_id = "zonemail-mailer", roles = ["zonemail-mailer"], active = true, email = "mailer@example.com" },
+]
+
+# No forward-auth gating in this demo (no proxy, no browser-app paths).
+policies = []
+
+# Lane B: janux's transactional mail (magic links, confirmations) is delivered
+# by zonemail's `POST /mail` API instead of Resend/SMTP.
+mail_backend = "zonemail"
+
+[seed.zonemail]
+base_url   = "http://zonemail:8081" # the zonemail service on the compose network
+from       = "noreply@example.com"  # MUST be provisioned in zonemail (it is -
+                                    # seeded by examples/zonemail.toml) or
+                                    # POST /mail answers 409.
+template   = "email-template.html"  # resolves through the embedded fallback
+verify_url = "http://auth.local:8080/login" # only the PATH is honored; janux
+                                    # swaps the origin per domain at send time
+# The Bearer token janux presents to zonemail for POST /mail. Zonemail's API
+# auth is ON, so this must be a valid janux-minted key carrying the
+# `zonemail-mailer` role. Seeded keys are minted ONCE at the boot that creates
+# them and printed to janux stdout as a grep-able "seeded api key:" line -
+# README.md step 2 shows how to capture one and paste it here. Until then,
+# janux's own mail sends answer 401 from zonemail (the curl demo in step 3
+# exercises the same credential path without needing this paste).
+api_token = "PASTE_THE_zonemail-mailer_TOKEN_HERE"
+
+# ---------------------------------------------------------------------------
+# Machine API keys, minted at first boot. Contract (janux docs/config.md):
+# mint-once per (user, domain, label) - the token is printed to stdout ONE
+# time (grep "seeded api key:" in `docker compose logs janux`), stored
+# encrypted, never re-exposed. `on_conflict` does not apply here.
+#
+# `issuer` is the client-visible origin, compared byte-for-byte at
+# verification: it MUST equal zonemail's [auth] issuer - http://auth.local:8080
+# (the compose alias + published port above).
+# ---------------------------------------------------------------------------
+
+# Operator key -> zonemail role `zonemail-operator`
+# (grants: mailboxes:*, domains:read, records:read, *:read).
+[[seed.api_keys]]
+user = "admin"
+issuer = "http://auth.local:8080"
+label = "zonemail-operator"
+domain = "auth.local"
+lifetime_seconds = 604800 # 7 days
+roles = ["zonemail-operator"]
+
+# Mailer key -> zonemail role `zonemail-mailer` (grant: mail:write ONLY).
+# This is the same credential the mail backend uses: paste it into
+# `[seed.zonemail] api_token` above for the full Lane B flow (README step 5).
+[[seed.api_keys]]
+user = "zonemail-mailer"
+issuer = "http://auth.local:8080"
+label = "zonemail-mailer"
+domain = "auth.local"
+lifetime_seconds = 7776000 # 90 days
+roles = ["zonemail-mailer"]

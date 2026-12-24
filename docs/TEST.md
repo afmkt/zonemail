@@ -204,7 +204,7 @@ curl http://localhost:8081/services                       # status of all
 curl -X POST http://localhost:8081/services/smtp/start
 curl -X POST http://localhost:8081/services/smtps/stop
 curl -X POST http://localhost:8081/services/mode \
-   -H "Content-Type: application/json" -d '{"mode":"smtp"}'
+   -H "Content-Type: application/json" -d '{"mode":"email"}'
 ```
 
 A service that isn't configured (e.g. `Smtps` with no `smtps_port`) is dormant.
