@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::auth::{write_rejection, AuthService, Decision};
 
 /// A `hoop()` that authenticates every request and authorizes it against the
-/// configured role grants.
+/// built-in resource-scoped role catalog.
 ///
 /// - When `auth.enabled` is `false`, it returns immediately and does nothing
 ///   (zero behaviour/latency change — the API stays open exactly as today).

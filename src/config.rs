@@ -3,7 +3,6 @@ use crate::services::BootMode;
 use config::{Config as ConfigLoader, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::collections::HashMap;
 
 /// A config-level mailbox entry. Can be a bare address string or a table that
 /// additionally sets a forward target.
@@ -198,15 +197,20 @@ impl Config {
 //
 // When `auth.enabled` is `true` (the default), every request to the HTTP API
 // must carry a JWT whose signature verifies against the configured key
-// material AND whose role claim is allowed by the configured role->permission
-// policy. Boot fails closed when enabled without key material or roles.
+// material AND whose role claim is allowed by the BUILT-IN resource-scoped
+// role catalog (`crate::auth::policy::BUILTIN_ROLES`). Boot fails closed
+// when enabled without key material. Roles are not configurable: the
+// upstream auth server mints tokens whose `roles` claim names built-in
+// roles like `mailbox-read` / `mail-write`.
 // Set `enabled = false` explicitly to run an open API (local/dev only).
 // ===========================================================================
 
 /// Top-level authentication/authorization configuration. Every field is
 /// `#[serde(default)]`; a config with no `[auth]` table is therefore
-/// *enabled* (with no key material), and boot fails closed until a key and
-/// at least one role are configured — see `AuthService::build`.
+/// *enabled* (with no key material), and boot fails closed until key
+/// material is configured — see `AuthService::build`. Authorization needs
+/// no configuration: roles are the built-in catalog in
+/// `crate::auth::policy::BUILTIN_ROLES`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthConfig {
@@ -227,18 +231,15 @@ pub struct AuthConfig {
     pub subject_claim: String,
       /// Claim name(s) from which the caller's role(s) are read. Each may name a
       /// bare string or an array of strings; all are unioned into the role set.
-      /// Default `["role"]`. The field name is configurable per the design.
+      /// Default `["role", "roles"]` — both conventions resolve out of the box
+      /// (janux emits a top-level `roles` array). Role values are matched
+      /// case-insensitively against the built-in catalog.
     pub role_claims: Vec<String>,
       /// Resource names that stay open regardless of `enabled`, matched against the
       /// governed resource of a route. `"health"` and `"doc"` are public by default.
     pub public: Vec<String>,
       /// Where the verification key material comes from.
     pub keys: KeyConfig,
-      /// Named roles and the permissions each is granted. This is the *only*
-      /// role-authoring surface; zonemail is a verifier, **not** an authz server,
-      /// so roles are declared here and the upstream auth server mints JWTs that
-      /// name one of these roles.
-    pub roles: HashMap<String, RoleConfig>,
 }
 
 /// Serde helper: accept both `audience = "foo"` (bare string) and
@@ -268,10 +269,9 @@ impl Default for AuthConfig {
             audience: Vec::new(),
             clock_skew_secs: 30,
             subject_claim: "sub".to_string(),
-            role_claims: vec!["role".to_string()],
+            role_claims: vec!["role".to_string(), "roles".to_string()],
             public: AuthConfig::default_public(),
             keys: KeyConfig::default(),
-            roles: HashMap::new(),
         }
      }
 }
@@ -281,35 +281,6 @@ impl AuthConfig {
       /// fallback the guard uses when config omits `public`.
     pub fn default_public() -> Vec<String> {
       ["health", "doc", "metrics"].into_iter().map(String::from).collect()
-     }
-}
-
-/// A named role and the permissions it is granted.
-///
-/// ```toml
-/// [auth.roles.viewer]
-/// grants   = ["domains:read", "mailboxes:read", "records:read", "messages:read"]
-///
-/// [auth.roles.editor]
-/// extends = ["viewer"]                          # inherit viewer's grants
-/// grants   = ["domains:write", "mailboxes:*", "records:*", "mail:write"]
-///
-/// [auth.roles.admin]
-/// grants   = ["*"]                               # everything
-/// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RoleConfig {
-      /// Grant tokens for this role. Each is `"*"`, `"res:*"`, `"*:verb"`, or
-      /// `"res:verb"`. See `crate::auth::policy`.
-    pub grants: Vec<String>,
-      /// Other role names whose grants this role inherits (union).
-    pub extends: Vec<String>,
-}
-
-impl Default for RoleConfig {
-    fn default() -> Self {
-        Self { grants: Vec::new(), extends: Vec::new() }
      }
 }
 
@@ -1090,10 +1061,12 @@ mod tests {
         #[test]
     fn auth_section_defaults_to_enabled() {
            // A config with no `[auth]` table is enabled by default (fail-closed:
-           // boot then requires key material + at least one role).
+           // boot then requires key material). Roles need no configuration —
+           // the built-in catalog is the policy — and the default role_claims
+           // read both common conventions.
         let cfg: Config = serde_json::from_str("{}").expect("defaults");
         assert!(cfg.auth.enabled, "auth must be enabled by default");
-        assert!(cfg.auth.roles.is_empty());
+        assert_eq!(cfg.auth.role_claims, vec!["role".to_string(), "roles".to_string()]);
           }
 
         #[test]
@@ -1154,9 +1127,11 @@ mod tests {
           }
 
         #[test]
-    fn auth_issuer_source_with_roles_deserializes() {
+    fn auth_issuer_source_deserializes_and_legacy_roles_are_ignored() {
            // A full `[auth]` table deserializes into the verifier shape, including
-             // the key-source `kind` and the named roles.
+             // the key-source `kind`. A leftover `roles` table from the old
+             // config-defined model is ignored (serde drops unknown fields)
+             // instead of failing the boot.
         let json = r#"{
              "auth": {
                "enabled": true,
@@ -1172,8 +1147,7 @@ mod tests {
                },
                "roles": {
                  "admin":  { "grants": ["*"] },
-                 "viewer": { "grants": ["domains:read", "records:read"] },
-                 "ops":    { "extends": ["viewer"], "grants": ["mailboxes:*"] }
+                 "viewer": { "grants": ["domains:read", "records:read"] }
                }
              }
            }"#;
@@ -1184,9 +1158,7 @@ mod tests {
         assert_eq!(a.keys.issuer.as_deref(), Some("https://janux.example.com"));
         assert_eq!(a.keys.algorithms, vec!["RS256".to_string()]);
         assert!(a.keys.fail_closed);
-        assert_eq!(a.roles.len(), 3);
-        assert_eq!(a.roles["admin"].grants, Vec::from(["*".to_string()]));
-        assert_eq!(a.roles["ops"].extends, Vec::from(["viewer".to_string()]));
+        assert_eq!(a.role_claims, vec!["role".to_string(), "roles".to_string()]);
           }
 
      #[test]

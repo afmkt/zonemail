@@ -1,19 +1,19 @@
-//! JWT bearer authentication with config-based role authorization.
+//! JWT bearer authentication with built-in resource-scoped role authorization.
 //!
 //! When `auth.enabled = false` the [`guard::AuthGuard`] is a no-op; the API
 //! behaves exactly as before. When enabled, a `Bearer` token presented on
 //! `Authorization` is verified — signature, algorithm allow-list, expiry, and
-//! optional issuer/audience — and its roles are matched against the configured
-//! policy.
+//! optional issuer/audience — and its roles are matched against the built-in
+//! catalog ([`policy::BUILTIN_ROLES`]): resource-scoped names like
+//! `mailbox-read` / `mail-write`, unioned across multiple roles.
 //!
 //! Two concerns are kept separate:
 //!
 //! * **Authentication** (`keys.rs`) — is the token valid? The token is the source
 //!   of truth for *who* is calling; no user is written to the database and no key
 //!   material is changed through the API.
-//! * **Authorization** (`policy.rs`) — with a fixed, config-based role model, does
-//!   the authenticated principal's `role` claim(s) permit this `(verb, resource)`?
-//!   Unknown roles are denied (default-deny).
+//! * **Authorization** (`policy.rs`) — does any role the token carries permit
+//!   this `(verb, resource)`? Unknown roles are denied (default-deny).
 //!
 //! The [`AuthService`] is cheap to clone (`Arc`-backed key material) and is held
 //! on [`crate::AppState`].
@@ -68,8 +68,6 @@ pub enum AuthError {
 pub enum AuthBuildError {
      #[error("`auth.enabled = true` but no verification key material is configured")]
     NoKeyMaterial,
-    #[error("`auth.enabled = true` but no roles are configured (define at least one `[auth.roles.*]`; every request would otherwise be denied)")]
-    NoRoles,
      #[error("a configured algorithm `{0}` is unknown (expected e.g. `HS256`, `RS256`, `ES256`)")]
     UnknownAlgorithm(String),
      #[error("could not parse the inline JWKS set: {0}")]
@@ -174,7 +172,7 @@ pub struct AuthService {
         // Configurable claim field names.
     subject_claim: String,
     role_claims: Vec<String>,
-        // The fixed, config-based role→route authorization policy.
+        // The built-in resource-scoped role→route authorization policy.
     policy: policy::AuthPolicy,
         // How a token's signature is checked.
     key_material: keys::KeyMaterial,
@@ -193,10 +191,8 @@ impl AuthService {
             leeway: 60,
             algorithms: vec![Algorithm::HS256],
             subject_claim: "sub".to_string(),
-            role_claims: vec!["role".to_string()],
-            policy: policy::AuthPolicy::build(
-                   &std::collections::HashMap::new(),
-                   &crate::config::AuthConfig::default_public()),
+            role_claims: vec!["role".to_string(), "roles".to_string()],
+            policy: policy::AuthPolicy::build(&crate::config::AuthConfig::default_public()),
             key_material: keys::KeyMaterial::Secret(Arc::new(empty_key())),
             fail_closed: true,
              })
@@ -213,11 +209,6 @@ impl AuthService {
             }
             let algorithms = build_algorithms(&cfg.keys)?;
         let key_material = build_key_material(cfg, &algorithms)?;
-        // Fail closed at boot instead of running a verifier that can never
-        // grant anything: with no roles, every governed request would 403.
-        if cfg.roles.is_empty() {
-            return Err(AuthBuildError::NoRoles);
-        }
 
            // Spawn a background refresh for remote/issuer key sets. For an inline
            // JWKS set this is a no-op.
@@ -235,7 +226,7 @@ impl AuthService {
             algorithms,
             subject_claim: cfg.subject_claim.clone(),
             role_claims: cfg.role_claims.clone(),
-            policy: policy::AuthPolicy::build(&cfg.roles, &cfg.public),
+            policy: policy::AuthPolicy::build(&cfg.public),
             key_material,
             fail_closed: cfg.keys.fail_closed,
              };
@@ -537,14 +528,6 @@ mod tests {
         cfg.role_claims = vec!["role".to_string(), "roles".to_string()];
         cfg.public = vec!["health".to_string(), "doc".to_string()];
         cfg.keys.kind = KeysKind::Secret;
-        cfg.roles.insert(
-             "admin".into(),
-              crate::config::RoleConfig { grants: vec!["*".to_string()], extends: vec![] },
-              );
-        cfg.roles.insert(
-             "read".into(),
-              crate::config::RoleConfig { grants: vec!["mailboxes:read".to_string()], extends: vec![] },
-              );
         cfg
          }
 
@@ -586,16 +569,16 @@ mod tests {
         cfg.keys.secret = Some("0123456789abcdefsecretstuff!".to_string());
         let svc = AuthService::build(&cfg).unwrap();
 
-               // A token matching the configured `iss`/`aud`, with two role fields.
-         let claims = r#"{"sub":"alice","role":"admin","roles":["ops"],
-                       "exp":9999999999}"#;
+               // A token matching the configured `iss`/`aud`, with roles in two fields.
+        let claims = r#"{"sub":"alice","role":"domain-read","roles":["mail-write"],
+                      "exp":9999999999}"#;
         let token = hs256(b"0123456789abcdefsecretstuff!", claims,
                  Some("https://janux.example/auth"),
                  Some("zonemail-api"),
                  None);
         let verified = svc.verify(&token).await.expect("verify must succeed");
         assert_eq!(verified.subject.as_deref(), Some("alice"));
-        assert_eq!(verified.roles, vec!["admin", "ops"]);
+        assert_eq!(verified.roles, vec!["domain-read", "mail-write"]);
           }
 
         #[tokio::test]
@@ -634,7 +617,7 @@ mod tests {
         #[test]
     fn enabled_default_config_fails_closed_without_key_material() {
              // Auth is enabled by default, so a bare `AuthConfig::default()`
-             // (no secret, no roles) must fail to build rather than silently
+             // (no secret) must fail to build rather than silently
              // run an open API.
             let cfg = AuthConfig::default();
             assert!(cfg.enabled);
@@ -642,15 +625,13 @@ mod tests {
         }
 
         #[test]
-    fn enabled_config_without_roles_fails_closed() {
+    fn enabled_config_builds_with_builtin_roles_only() {
+            // No role definitions exist in config anymore — the built-in
+            // catalog is the policy — so key material alone builds cleanly.
             let mut cfg = AuthConfig::default();
             cfg.enabled = true;
             cfg.keys.secret = Some("a-long-enough-secret-value".to_string());
-            // Key material present, but no roles: still fail closed.
-            assert!(matches!(
-                AuthService::build(&cfg),
-                Err(AuthBuildError::NoRoles)
-            ));
+            assert!(AuthService::build(&cfg).is_ok());
         }
 
         #[test]
@@ -661,10 +642,6 @@ mod tests {
             cfg.enabled = true;
             cfg.keys.kind = KeysKind::Secret;
             cfg.keys.secret_env = Some("ZONEMAIL_TEST_SECRET_ENV_OK".to_string());
-            cfg.roles.insert(
-                "admin".into(),
-                crate::config::RoleConfig { grants: vec!["*".to_string()], extends: vec![] },
-            );
             let res = AuthService::build(&cfg);
             unsafe { std::env::remove_var("ZONEMAIL_TEST_SECRET_ENV_OK") };
             assert!(res.is_ok(), "a set secret_env variable must resolve");
@@ -730,11 +707,15 @@ mod tests {
         cfg.keys.secret = Some("secret-value!!".to_string());
         let svc = AuthService::build(&cfg).unwrap();
 
-               // A `read` role may read `mailboxes` but not `mail`.
-            let ok_target = policy::route_target("/mailboxes", &salvo::http::Method::GET).unwrap();
-        assert!(svc.authorize(&vec!["read".to_string()], &ok_target));
-        let denied_target = policy::route_target("/mail", &salvo::http::Method::GET).unwrap();
-        assert!(!svc.authorize(&vec!["read".to_string()], &denied_target));
+               // `mailbox-read` reads mailboxes but never writes them; a
+               // `mail-write` token sends mail yet stays out of mailboxes.
+            let read_target = policy::route_target("/mailboxes", &salvo::http::Method::GET).unwrap();
+        assert!(svc.authorize(&vec!["mailbox-read".to_string()], &read_target));
+        let write_target = policy::route_target("/mailboxes", &salvo::http::Method::POST).unwrap();
+        assert!(!svc.authorize(&vec!["mailbox-read".to_string()], &write_target));
+        let send_target = policy::route_target("/mail", &salvo::http::Method::POST).unwrap();
+        assert!(svc.authorize(&vec!["mail-write".to_string()], &send_target));
+        assert!(!svc.authorize(&vec!["mail-write".to_string()], &read_target));
           }
 
            #[test]
@@ -743,8 +724,7 @@ mod tests {
         // service enforces nothing. These are exercised end-to-end via the guard in
         // the integration tests; here we just assert the disabled service builds.
         let _ = AuthService::disabled();
-        let cfg = std::collections::HashMap::new();
-        let _ = policy::AuthPolicy::build(&cfg, &[]);
+        let _ = policy::AuthPolicy::build(&[]);
         }
 
         /// Drives `AuthService::enforce` directly with hand-built requests — the
@@ -782,14 +762,14 @@ mod tests {
         let d = svc.enforce(&req("/health", None)).await;
         assert!(matches!(d, Decision::Continue(None)), "public must bypass");
 
-               // 3. A valid admin token (wildcard grant) -> Continue(claims).
-        let token = hs256(b"s3cr3t-value!!", r#"{"sub":"a","role":"admin","exp":32503680000}"#,
+               // 3. A valid `domain-read` token -> Continue(claims) on GET /domains.
+        let token = hs256(b"s3cr3t-value!!", r#"{"sub":"a","role":"domain-read","exp":32503680000}"#,
                  Some(ISS), Some(AUD), None);
         let d = svc.enforce(&req("/domains", Some(&token))).await;
-        assert!(matches!(d, Decision::Continue(Some(_))), "admin must pass");
+        assert!(matches!(d, Decision::Continue(Some(_))), "domain-read must pass GET /domains");
 
-               // 4. The `read` role can reach mailboxes but not domains -> Forbidden (403).
-        let token = hs256(b"s3cr3t-value!!", r#"{"sub":"r","role":"read","exp":32503680000}"#,
+               // 4. `mailbox-read` reaches mailboxes but not domains -> Forbidden (403).
+        let token = hs256(b"s3cr3t-value!!", r#"{"sub":"r","role":"mailbox-read","exp":32503680000}"#,
                  Some(ISS), Some(AUD), None);
         let d = svc.enforce(&req("/domains", Some(&token))).await;
         assert!(matches!(d, Decision::Forbidden(_)), "reader must 403 on /domains");
@@ -811,6 +791,26 @@ mod tests {
                  Some(ISS), Some(AUD), None);
         let d = svc.enforce(&req("/domains", Some(&token))).await;
         assert!(matches!(d, Decision::Unauthenticated(_)), "bad sig must 401");
+
+               // 8. Multiple roles union: mail-write may send, mailbox-read may
+               //    browse mailboxes; neither touches domains.
+        let token = hs256(b"s3cr3t-value!!",
+                 r#"{"sub":"m","roles":["mail-write","mailbox-read"],"exp":32503680000}"#,
+                 Some(ISS), Some(AUD), None);
+        let mut send = req("/mail", Some(&token));
+        *send.method_mut() = Method::POST;
+        let d = svc.enforce(&send).await;
+        assert!(matches!(d, Decision::Continue(Some(_))), "mail-write may POST /mail");
+        let d = svc.enforce(&req("/mailboxes", Some(&token))).await;
+        assert!(matches!(d, Decision::Continue(Some(_))), "mailbox-read may read mailboxes");
+        let d = svc.enforce(&req("/domains", Some(&token))).await;
+        assert!(matches!(d, Decision::Forbidden(_)), "no domain grant");
+
+               // 9. A token whose roles are ALL unknown is denied (default-deny).
+        let token = hs256(b"s3cr3t-value!!", r#"{"sub":"u","role":"banana","exp":32503680000}"#,
+                 Some(ISS), Some(AUD), None);
+        let d = svc.enforce(&req("/domains", Some(&token))).await;
+        assert!(matches!(d, Decision::Forbidden(_)), "unknown roles must 403");
 
         // Silence unused-import lints if a variant above omits one arm.
         let _ = (Method::GET, HeaderName::from_static("authorization"));

@@ -38,16 +38,23 @@ name = "zonemail-demo"
 domains = [{ id = "auth.local", cors = [] }]
 
 # Declared before users so user / api-key role references resolve. The
-# `zonemail-*` names are what zonemail's [auth.roles.*] table name-matches
-# against the token's `roles` claim.
-roles = ["root", "admin", "user", "zonemail-admin", "zonemail-operator", "zonemail-mailer"]
+# `*-read`/`*-write` names are ZONEMAIL's built-in role catalog
+# (src/auth/policy.rs `BUILTIN_ROLES`): zonemail name-matches the token's
+# `roles` claim against them, so the integration only authorizes janux roles
+# carrying those exact names.
+roles = ["root", "admin", "user",
+         "domain-read", "mailbox-read", "mailbox-write",
+         "record-read", "mail-read", "service-read", "mail-write"]
 
 users = [
   { external_id = "root", roles = ["root"], active = true, email = "root@example.com" },
-  { external_id = "admin", roles = ["admin", "zonemail-operator"], active = true, email = "admin@example.com" },
-  # Dedicated machine user for the mail path - holds ONLY the mailer role
+  { external_id = "admin", roles = ["admin", "user"], active = true, email = "admin@example.com" },
+  # Day-to-day mail operator: mailbox CRUD + reads across the board, but no
+  # domain/record/service writes and no mail send.
+  { external_id = "zonemail-operator", roles = ["mailbox-read", "mailbox-write", "domain-read", "record-read", "mail-read", "service-read"], active = true, email = "operator@example.com" },
+  # Dedicated machine user for the mail path - holds ONLY the send role
   # (least privilege; janux enforces subset-of-owner when minting keys).
-  { external_id = "zonemail-mailer", roles = ["zonemail-mailer"], active = true, email = "mailer@example.com" },
+  { external_id = "zonemail-mailer", roles = ["mail-write"], active = true, email = "mailer@example.com" },
 ]
 
 # No forward-auth gating in this demo (no proxy, no browser-app paths).
@@ -67,7 +74,7 @@ verify_url = "http://auth.local:8080/login" # only the PATH is honored; janux
                                     # swaps the origin per domain at send time
 # The Bearer token janux presents to zonemail for POST /mail. Zonemail's API
 # auth is ON, so this must be a valid janux-minted key carrying the
-# `zonemail-mailer` role. Seeded keys are minted ONCE at the boot that creates
+# `mail-write` role. Seeded keys are minted ONCE at the boot that creates
 # them and printed to janux stdout as a grep-able "seeded api key:" line -
 # README.md step 2 shows how to capture one and paste it here. Until then,
 # janux's own mail sends answer 401 from zonemail (the curl demo in step 3
@@ -85,17 +92,17 @@ api_token = "PASTE_THE_zonemail-mailer_TOKEN_HERE"
 # (the compose alias + published port above).
 # ---------------------------------------------------------------------------
 
-# Operator key -> zonemail role `zonemail-operator`
-# (grants: mailboxes:*, domains:read, records:read, *:read).
+# Operator key -> carries the built-in operator roles (mailbox CRUD +
+# domain/record/mail/service reads).
 [[seed.api_keys]]
-user = "admin"
+user = "zonemail-operator"
 issuer = "http://auth.local:8080"
 label = "zonemail-operator"
 domain = "auth.local"
 lifetime_seconds = 604800 # 7 days
-roles = ["zonemail-operator"]
+roles = ["mailbox-read", "mailbox-write", "domain-read", "record-read", "mail-read", "service-read"]
 
-# Mailer key -> zonemail role `zonemail-mailer` (grant: mail:write ONLY).
+# Mailer key -> `mail-write` (send via POST /mail + delete message history).
 # This is the same credential the mail backend uses: paste it into
 # `[seed.zonemail] api_token` above for the full Lane B flow (README step 5).
 [[seed.api_keys]]

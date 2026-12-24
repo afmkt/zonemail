@@ -19,8 +19,8 @@
 # What this demonstrates (see ../docs/JANUX_INTEGRATION.md):
 #   * Lane A1 - the zonemail API gated by janux JWTs: offline RS256
 #     verification against janux's JWKS, role name-mapping (janux `roles`
-#     claim <-> zonemail `[auth.roles.*]` grants), least privilege between a
-#     mailer key and an operator key.
+#     claim <-> zonemail's built-in resource-scoped catalog), least privilege
+#     between a mailer key and an operator key.
 #   * Lane B wiring - janux's mail backend is zonemail (`POST /mail` with the
 #     seeded mailer API key); zonemail's outbound is relayed to mailpit.
 #

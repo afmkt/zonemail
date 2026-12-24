@@ -81,12 +81,26 @@ mailboxes = []
 # HTTP API authentication & authorization (JWT / bearer).
 #
 # Auth is ENABLED BY DEFAULT: every governed route requires a valid bearer
-# JWT, and boot FAILS CLOSED if no key material or no roles are configured
-# (there is no silent open-API fallback). `health` and `doc` stay public so
-# probes/docs remain reachable. Default-deny when enabled. The model is
-# config-only: zonemail is a *verifier*, not an authz server, so roles are
-# declared here and the upstream auth server mints tokens that name one of
-# these roles.
+# JWT, and boot FAILS CLOSED if no key material is configured (there is no
+# silent open-API fallback). `health` and `doc` stay public so probes/docs
+# remain reachable. Default-deny when enabled. Zonemail is a *verifier*,
+# not an authz server: authorization runs against a BUILT-IN, resource-scoped
+# role catalog — no roles are declared in config. The upstream auth server
+# mints tokens whose `roles` claim names those roles.
+#
+# Built-in roles (matched case-insensitively; a JWT may carry several — the
+# grants UNION, so CRUD on a resource = holding its read+write pair):
+#
+#   domain-read   / domain-write    — domains CRUD
+#   mailbox-read  / mailbox-write    — mailboxes CRUD (incl. inbox/sent views)
+#   record-read   / record-write     — DNS records CRUD
+#   mail-read     / mail-write       — send (POST /mail) + message history read/delete
+#   service-read  / service-write    — listener start/stop/mode control
+#
+#   `-read` covers GET/HEAD/OPTIONS; `-write` covers every mutating verb
+#   (write + delete). A send-only mailer is ["mail-write"]; a read-only
+#   auditor takes the `-read` roles it needs. Unknown role names grant
+#   nothing.
 #
 # To run a fully open API for local/dev only, set explicitly:
 #   [auth]
@@ -105,8 +119,9 @@ mailboxes = []
 #
 #     # Claim names (configurable). `role_claims` names one or more fields; each
 #     # may be a bare string or an array of strings, all unioned into the set.
+#     # Values are matched case-insensitively against the built-in catalog.
 #    subject_claim = "sub",
-#    role_claims = [ "role" ],           # e.g. [ "role", "roles" ]
+#    role_claims = [ "role", "roles" ],  # the default: both conventions resolve
 #
 #     # Resources that stay open even when auth is enabled. `health` and `doc` are
 #     # public by default; add/remove here.
@@ -148,17 +163,10 @@ mailboxes = []
 #    algorithms = [ "RS256" ],
 #   }
 #
-#   # Named roles. `grants` are `"*"`, `"<resource>:*"`, `"*:<verb>"`, or
-#   # "<resource>:<verb>". `extends` inherits another role's grants (unioned).
-#   # [auth.roles.admin]
-#   #   grants = [ "*" ]
-#   #
-#   # [auth.roles.viewer]
-#   #   grants = [ "domains:read", "records:read" ]
-#   #
-#   # [auth.roles.ops]
-#   #   extends = [ "viewer" ]
-#   #   grants = [ "mailboxes:*", "*:read" ]
+#   # Roles are BUILT-IN (the catalog at the top of this section) —
+#   # `[auth.roles.*]` is gone. A leftover roles table in an old config is
+#   # ignored on deserialize; tokens must carry built-in role names
+#   # (`domain-read` … `service-write`) in their `roles` claim.
 
 # ===========================================================================
 # HTTP API rate limiting.

@@ -6,8 +6,8 @@ A one-command Docker Compose stack wiring the two services together the way
 - **janux** (auth server) seeds a tenant `auth.local` with demo users and two
   machine API keys — an **operator** and a **mailer**.
 - **zonemail** (mail stack) verifies janux-minted JWTs **offline** against
-  janux's JWKS (OIDC discovery, RS256) and maps janux role names onto its own
-  `mail:write` / `mailboxes:*` / … grants. This is **Lane A1**.
+  janux's JWKS (OIDC discovery, RS256) and resolves its role names against a
+  built-in resource-scoped catalog (`mailbox-read`/`mail-write`/…). This is **Lane A1**.
 - janux's mail backend is zonemail (`POST /mail` with the mailer key), and
   zonemail relays **all** outbound mail to **Mailpit** — so the whole mail path
   is self-contained and visible at <http://localhost:8025>. This is the
@@ -38,7 +38,7 @@ once, at the boot that creates it (then stored encrypted, never re-exposed):
 
 ```bash
 docker compose logs janux | grep "seeded api key"
-# seeded api key: tenant=zonemail-demo user=admin ... label=zonemail-operator ... token=eyJhbGci...
+# seeded api key: tenant=zonemail-demo user=zonemail-operator ... label=zonemail-operator ... token=eyJhbGci...
 # seeded api key: tenant=zonemail-demo user=zonemail-mailer ... label=zonemail-mailer ... token=eyJhbGci...
 
 export OPERATOR_TOKEN="<token from the zonemail-operator line>"
@@ -57,16 +57,16 @@ Zonemail's API is on <http://localhost:8081> (interactive docs — public — at
 # No token -> 401 (auth is enabled by default, default-deny)
 curl -s http://localhost:8081/domains
 
-# Operator key -> janux role "zonemail-operator" maps to the operator grants:
+# Operator key -> carries the built-in operator roles (mailbox CRUD + reads):
 # list the seeded demo domain
 curl -s -H "Authorization: Bearer $OPERATOR_TOKEN" http://localhost:8081/domains
 
-# ...and provision a mailbox (grants include mailboxes:*)
+# ...and provision a mailbox (mailbox-write)
 curl -s -X POST http://localhost:8081/mailboxes \
   -H "Authorization: Bearer $OPERATOR_TOKEN" -H 'Content-Type: application/json' \
   -d '{"id": "alice@example.com"}'
 
-# Mailer key -> role "zonemail-mailer" maps to mail:write ONLY:
+# Mailer key -> carries `mail-write` ONLY (send + delete history):
 # it may send ...
 curl -s -X POST http://localhost:8081/mail \
   -H "Authorization: Bearer $MAILER_TOKEN" -H 'Content-Type: application/json' \
@@ -94,7 +94,7 @@ deliver its transactional mail (magic links, confirmations) through zonemail:
 2. `docker compose restart janux` (the mail backend config is read at boot).
 3. Trigger a janux mail ceremony (e.g. an email-factor login for a user with
    an email address) — the mail flows janux → `POST /mail` → zonemail queue →
-   Mailpit, authorized by the same `zonemail-mailer` role.
+   Mailpit, authorized by the same `mail-write` role.
 
 Browser note: completing janux's *login UI* in a browser needs HTTPS (its
 session cookies are `Secure` + host-only), which is why janux's own examples
@@ -112,7 +112,7 @@ A2) pattern.
 | `issuer = "http://auth.local:8080"` in both configs | both `.toml` files | `iss` is compared **byte-for-byte**; seeded key issuers, janux's derived issuer, and zonemail's `[auth] issuer` must all agree |
 | `audience` omitted | `zonemail.toml` | janux sets `aud` = tenant domain, never `"zonemail-api"` — the example config's value would reject every janux token (integration doc §5.2) |
 | `role_claims = ["roles"]` | `zonemail.toml` | janux emits a top-level `roles` string array (serde flatten) |
-| Role name-matching | both `.toml` files | janux users hold `zonemail-operator` / `zonemail-mailer`; zonemail declares grants under the same names; unknown roles are denied |
+| Role name-matching | both `.toml` files | janux roles carry zonemail's built-in names (`mail-write`, `mailbox-read`, …); unknown roles are denied |
 | `kind = "issuer"` + RS256 + `fail_closed` | `zonemail.toml` | OIDC discovery → cached JWKS with background refresh; RS256 pinned; unreachable key source ⇒ 401, never open |
 | Outbound relay → mailpit | `zonemail.toml` | demo mail never touches real MX hosts |
 

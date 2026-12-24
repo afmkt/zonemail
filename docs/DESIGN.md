@@ -192,15 +192,19 @@ runtime owns independently.
 The API router is wrapped by an enabled-by-default `AuthGuard` (`src/auth`):
 
 * Auth is **enabled by default**: `AuthService::build` fails closed at boot
-    when key material or roles are missing. `auth.enabled = false` (explicit)
+    when key material is missing. `auth.enabled = false` (explicit)
     makes the guard a pure pass-through — local/dev only.
 * When enabled, every governed route requires a valid bearer token; `health` and
     the `/doc` routes stay public. The instance is a **verifier**, not an authz
-    server: roles, grants, and the verification key material are declared in the
-    `[auth]` config table.
+    server: the upstream auth server mints the JWTs, and authorization runs
+    against a **built-in, resource-scoped role catalog** (`BUILTIN_ROLES` in
+    `src/auth/policy.rs`) — roles like `mailbox-read` / `mail-write`, read from
+    the token's role claims (multiple roles union). No roles are declared in
+    configuration.
 * Token sources cover symmetric `secret`, inline `jwks`, fetched `jwks_remote`,
     and `issuer`/OIDC discovery. Decisions come from `AuthService` and are
-    recorded as `Decision` allow/deny results against a configurable policy.
+    recorded as `Decision` allow/deny results; unknown role names are denied
+    (default-deny).
 
 ---
 

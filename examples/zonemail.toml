@@ -96,23 +96,13 @@ algorithms = ["RS256"]
 fail_closed = true
 
 # ---------------------------------------------------------------------------
-# Role grants, NAME-MATCHED against the values in janux tokens' `roles` claim
-# (case-insensitive). Grant grammar: "*" | "res:*" | "*:verb" | "res:verb"
-# over resources domains/mailboxes/records/mail/services/messages and verbs
-# read/write/delete. Unknown roles are denied (default-deny), so a role janux
-# never mints is useless here - and a grant here only matters if janux users
-# hold the matching role name (see config/janux.toml).
+# Roles are BUILT-IN — nothing to declare here. Zonemail resolves janux
+# tokens' `roles` claim (case-insensitive) against a resource-scoped catalog:
+# {domain, mailbox, record, mail, service} x {read, write}, where -write
+# covers every mutating verb (write + delete) and a JWT may carry several
+# roles (grants union). The demo's janux users hold the built-in names
+# directly: `zonemail-mailer` -> ["mail-write"] (send-only),
+# `zonemail-operator` -> mailbox CRUD + domain/record/mail/service reads
+# (day-to-day mail ops; no domain/record/service writes). Unknown role
+# names grant nothing (default-deny). See src/auth/policy.rs BUILTIN_ROLES.
 # ---------------------------------------------------------------------------
-[auth.roles.zonemail-admin]
-grants = ["*"]
-
-[auth.roles.zonemail-operator]
-grants = ["mailboxes:*", "domains:read", "records:read", "*:read"]
-
-[auth.roles.zonemail-viewer]
-grants = ["domains:read", "records:read", "mailboxes:read", "messages:read"]
-
-# Least privilege for the mail path: may enqueue mail, cannot read message
-# history or provision anything. Held by the seeded `zonemail-mailer` user.
-[auth.roles.zonemail-mailer]
-grants = ["mail:write"]
