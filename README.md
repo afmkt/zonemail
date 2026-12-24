@@ -44,6 +44,16 @@ RFC-7807-style error document, and list endpoints are paginated (`limit`/`offset
   idempotent and conflict-safe (differing records are reported, not
   overwritten; `force` replaces them; `dry_run` previews; nothing is ever
   deleted).
+- **DNS migration** — `POST /domains/{id}/migrate` moves an **existing**
+  domain onto zonemail's DNS (the domain must be provisioned first): checks
+  readiness (RDAP registration/expiry/hold, live NS lookup — including naming
+  the registrar to go to), copies the current records from a zone-file export,
+  explicit records, or DNS probing of the current host (conflict-safe, never
+  deletes), and **always** returns the records plus the nameserver delegation
+  to set at the registrar with step-by-step instructions. The NS cutover is a
+  registrar operation and is deliberately not automated; coverage is reported
+  honestly (probing cannot see names it does not know — a zone-file import is
+  the completeness path). See `docs/DNS_MIGRATION.md`.
 - **Protocol debug logging** — `protocol_debug = true` overlays curated
   trace/debug directives on the working `RUST_LOG` filter (`crate::telemetry`):
   DNS query/response pairs, inbound SMTP sessions + envelopes, outbound

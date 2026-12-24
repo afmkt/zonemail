@@ -38,11 +38,17 @@ const PROTOCOL_DEBUG_DIRECTIVES: &[&str] = &[
 /// Install the global tracing subscriber: a `log`-facade bridge first (so
 /// `log`-logging dependencies keep flowing, as the bare `fmt::init()` did
 /// implicitly), then the filter from [`build_filter`].
+///
+/// `try_init` rather than `init`: the subscriber's default `tracing-log`
+/// feature makes the fmt builder install its *own* LogTracer after setting
+/// the global default — which fails (`SetLoggerError`) because the bridge
+/// above is already in place. The failure is benign (subscriber installed,
+/// bridge installed); `init` would panic on it and take the daemon down.
 pub fn init_tracing(protocol_debug: bool) {
     let _ = tracing_log::LogTracer::init();
-    tracing_subscriber::fmt()
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(build_filter(protocol_debug))
-        .init();
+        .try_init();
 }
 
 /// The filter [`init_tracing`] installs — split out for testing. `RUST_LOG`

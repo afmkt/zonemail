@@ -154,6 +154,10 @@ pub struct Config {
     /// working when `enabled` is false. See [`DnssecConfig`].
     #[serde(default)]
     pub dnssec: DnssecConfig,
+    /// DNS migration settings ([`MigrationConfig`]) backing
+    /// `POST /domains/{id}/migrate`.
+    #[serde(default)]
+    pub migration: MigrationConfig,
 }
 
 impl Default for Config {
@@ -179,6 +183,7 @@ impl Default for Config {
             dns_config: DnsConfig::default(),
             dns_tls: DnsTlsConfig::default(),
             dnssec: DnssecConfig::default(),
+            migration: MigrationConfig::default(),
          }
     }
 }
@@ -614,6 +619,31 @@ pub enum DnsProviderKind {
         /// Env var holding the API password.
         api_password_env: String,
     },
+}
+
+
+// ===========================================================================
+// DNS migration ([migration])
+//
+// Backs `POST /domains/{id}/migrate` (see `crate::migrate` and
+// `docs/DNS_MIGRATION.md`). The only knob is the instance's public
+// nameserver identity — the NS values the cutover instructions tell the
+// operator to set at the registrar. Out-of-bailiwick nameservers (e.g.
+// `ns1.zonemail.example`) need no glue records and are preferred.
+// ===========================================================================
+
+/// DNS migration settings. Every field defaults, so an absent `[migration]`
+/// table is valid: with no `public_nameservers`, the cutover instructions fall
+/// back to derived in-bailiwick `ns1.<domain>`/`ns2.<domain>` placeholders and
+/// warn the operator to configure real nameservers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MigrationConfig {
+    /// The nameservers to delegate the domain to after migration — what
+    /// `POST /domains/{id}/migrate` reports as `cutover.nameservers_to_set`.
+    /// Empty (default) ⇒ derived `ns1.<domain>`/`ns2.<domain>` placeholders
+    /// (with a glue/in-bailiwick warning).
+    pub public_nameservers: Vec<String>,
 }
 
 

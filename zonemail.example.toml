@@ -393,6 +393,24 @@ mailboxes = []
 #   api_password_env = "CONTABO_API_PASSWORD"
 
 # ===========================================================================
+# DNS migration ([migration]) — POST /domains/{id}/migrate.
+#
+# The only knob is the instance's public nameserver identity: what the
+# cutover instructions tell the operator to set at the registrar. Out-of-
+# bailiwick nameservers (as below) need NO glue records — preferred. When
+# unset, migrate derives in-bailiwick ns1.<domain>/ns2.<domain> placeholders
+# and warns. See docs/DNS_MIGRATION.md.
+#
+# The NS cutover itself is a registrar operation zonemail does NOT automate:
+# migrate checks readiness, copies the domain's existing records into
+# zonemail's zone (conflict-safe, never deletes), and always returns the
+# records + delegation to apply by hand.
+# ===========================================================================
+
+# [migration]
+#   public_nameservers = ["ns1.zonemail.example", "ns2.zonemail.example"]
+
+# ===========================================================================
 # DNS server posture ([dns_server]). Defaults: AXFR loopback-only, 256
 # concurrent handlers, 100 req/s per source IP (burst 200).
 # ===========================================================================

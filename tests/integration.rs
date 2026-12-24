@@ -530,3 +530,201 @@ async fn mail_records_push_to_registered_provider() {
         .await;
     assert_eq!(res.status_code, Some(StatusCode::OK), "internal still applies");
 }
+
+// ----- DNS migration endpoint -----
+
+/// Deterministic stand-in for the live migration source: no RDAP HTTP, no
+/// DNS queries (the unit tests in `crate::migrate` cover the orchestration
+/// logic; these exercise the HTTP surface end to end).
+struct FakeMigrationSource {
+    rdap: zonemail::migrate::RdapInfo,
+    ns: Vec<String>,
+}
+
+impl Default for FakeMigrationSource {
+    fn default() -> Self {
+        Self {
+            rdap: zonemail::migrate::RdapInfo {
+                reachable: true,
+                not_found: false,
+                registrar: Some("Example Registrar, Inc.".to_string()),
+                expires: Some("2027-03-14T04:00:00Z".to_string()),
+                signed: Some(false),
+                hold: false,
+            },
+            ns: vec!["ns1.old-host.com".to_string(), "ns2.old-host.com".to_string()],
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl zonemail::migrate::MigrationSource for FakeMigrationSource {
+    async fn registrar(&self, _domain: &str) -> zonemail::migrate::RdapInfo {
+        self.rdap.clone()
+    }
+    async fn nameservers(&self, _domain: &str) -> (Vec<String>, Option<String>) {
+        (self.ns.clone(), None)
+    }
+    async fn probe(
+        &self,
+        _name: &str,
+        _rtype: zonemail::db::RecordType,
+    ) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// A service whose migration source is the fake above.
+async fn api_service_with_migration(
+    source: std::sync::Arc<dyn zonemail::migrate::MigrationSource>,
+) -> salvo::Service {
+    let mut state = AppState::connect_in_memory().await.expect("in-memory state");
+    state.migration_source = source;
+    let router = create_router().hoop(affix_state::inject(state));
+    salvo::Service::new(router)
+}
+
+const MIGRATE_ZONE_FILE: &str = "\
+$ORIGIN example.com.
+$TTL 3600
+@              IN  MX   10 mail.example.com.
+@              IN  TXT  \"v=spf1 mx ~all\"
+_dmarc         IN  TXT  \"v=DMARC1; p=none\"
+mail           IN  A    192.0.2.1
+";
+
+#[tokio::test]
+async fn migrate_copies_a_zone_file_and_returns_cutover_instructions() {
+    let service =
+        api_service_with_migration(std::sync::Arc::new(FakeMigrationSource::default())).await;
+
+    // Precondition: the domain must be provisioned first.
+    let res = TestClient::post("http://localhost/domains")
+        .json(&serde_json::json!({"id": "example.com"}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK), "domain created");
+
+    let mut res = TestClient::post("http://localhost/domains/example.com/migrate")
+        .json(&serde_json::json!({"zone_file": MIGRATE_ZONE_FILE}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK), "migrate");
+    let body: serde_json::Value =
+        serde_json::from_str(&res.take_string().await.expect("body text")).expect("json");
+    assert_eq!(body["ok"], serde_json::json!(true));
+    let data = &body["data"];
+    assert_eq!(data["status"], serde_json::json!("records_copied"));
+    assert_eq!(data["applied"], serde_json::json!(true));
+    assert_eq!(data["coverage"]["copied"], serde_json::json!(4));
+    assert_eq!(data["coverage"]["conflicts"], serde_json::json!(0));
+    assert_eq!(data["coverage"]["verified"], serde_json::json!(true));
+    // The registrar was identified via RDAP and named in the instructions.
+    assert_eq!(
+        data["registrar"]["name"],
+        serde_json::json!("Example Registrar, Inc.")
+    );
+    assert_eq!(data["checks"]["registered"], serde_json::json!(true));
+    assert_eq!(
+        data["checks"]["current_nameservers"],
+        serde_json::json!(["ns1.old-host.com", "ns2.old-host.com"])
+    );
+    assert_eq!(data["cutover"]["automatic"], serde_json::json!(false));
+    assert_eq!(
+        data["cutover"]["nameservers_to_set"],
+        serde_json::json!(["ns1.example.com", "ns2.example.com"])
+    );
+    assert!(data["cutover"]["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i.as_str().unwrap().contains("Example Registrar, Inc.")));
+
+    // The records landed in zonemail's zone.
+    let mut res = TestClient::get("http://localhost/records?domain_id=example.com")
+        .send(&service)
+        .await;
+    let body: serde_json::Value =
+        serde_json::from_str(&res.take_string().await.expect("body text")).expect("json");
+    assert_eq!(body["data"]["items"].as_array().unwrap().len(), 4);
+
+    // Re-running is idempotent: everything reports unchanged.
+    let mut res = TestClient::post("http://localhost/domains/example.com/migrate")
+        .json(&serde_json::json!({"zone_file": MIGRATE_ZONE_FILE}))
+        .send(&service)
+        .await;
+    let body: serde_json::Value =
+        serde_json::from_str(&res.take_string().await.expect("body text")).expect("json");
+    assert_eq!(body["data"]["coverage"]["unchanged"], serde_json::json!(4));
+}
+
+#[tokio::test]
+async fn migrate_requires_the_domain_to_be_provisioned() {
+    let service =
+        api_service_with_migration(std::sync::Arc::new(FakeMigrationSource::default())).await;
+    let res = TestClient::post("http://localhost/domains/ghost.example/migrate")
+        .json(&serde_json::json!({}))
+        .send(&service)
+        .await;
+    assert_eq!(
+        res.status_code,
+        Some(StatusCode::NOT_FOUND),
+        "unprovisioned domain is the documented precondition failure"
+    );
+}
+
+#[tokio::test]
+async fn migrate_reports_not_ready_for_an_unregistered_domain() {
+    let source = FakeMigrationSource {
+        rdap: zonemail::migrate::RdapInfo {
+            reachable: true,
+            not_found: true,
+            ..Default::default()
+        },
+        ..FakeMigrationSource::default()
+    };
+    let service = api_service_with_migration(std::sync::Arc::new(source)).await;
+    let res = TestClient::post("http://localhost/domains")
+        .json(&serde_json::json!({"id": "example.com"}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+
+    let mut res = TestClient::post("http://localhost/domains/example.com/migrate")
+        .json(&serde_json::json!({"zone_file": MIGRATE_ZONE_FILE}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+    let body: serde_json::Value =
+        serde_json::from_str(&res.take_string().await.expect("body text")).expect("json");
+    assert_eq!(body["data"]["status"], serde_json::json!("not_ready"));
+    assert_eq!(body["data"]["applied"], serde_json::json!(false));
+    assert!(body["data"]["records"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn migrate_dry_run_writes_nothing() {
+    let service =
+        api_service_with_migration(std::sync::Arc::new(FakeMigrationSource::default())).await;
+    let res = TestClient::post("http://localhost/domains")
+        .json(&serde_json::json!({"id": "example.com"}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+
+    let mut res = TestClient::post("http://localhost/domains/example.com/migrate")
+        .json(&serde_json::json!({"zone_file": MIGRATE_ZONE_FILE, "dry_run": true}))
+        .send(&service)
+        .await;
+    let body: serde_json::Value =
+        serde_json::from_str(&res.take_string().await.expect("body text")).expect("json");
+    assert_eq!(body["data"]["applied"], serde_json::json!(false));
+    assert_eq!(body["data"]["coverage"]["copied"], serde_json::json!(4));
+
+    let mut res = TestClient::get("http://localhost/records?domain_id=example.com")
+        .send(&service)
+        .await;
+    let body: serde_json::Value =
+        serde_json::from_str(&res.take_string().await.expect("body text")).expect("json");
+    assert_eq!(body["data"]["items"].as_array().unwrap().len(), 0);
+}

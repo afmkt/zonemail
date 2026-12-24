@@ -8,6 +8,7 @@ pub mod dnssec;
 pub mod dkim;
 pub mod dns_providers;
 pub mod mail_records;
+pub mod migrate;
 pub mod telemetry;
 pub mod email;
 pub mod rate_limit;

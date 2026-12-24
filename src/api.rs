@@ -44,6 +44,7 @@ use crate::mail_records::{
     apply_internal, compute_bundle, BundleOptions, MailRecordsRequest, RecordOutcome,
     INTERNAL_PROVIDER,
 };
+use crate::migrate::MigrateRequest;
 use crate::send::{enqueue_forward, enqueue_outbound};
 use crate::services::{BootMode, Service, ServiceManager, ServiceReport, ServiceResult};
 use lettre::message::{header::ContentType, Mailbox as LettreMailbox, Message as LettreMessage};
@@ -2180,6 +2181,83 @@ async fn provision_mail_records(req: &mut Request, depot: &mut Depot, res: &mut 
     }
 }
 
+/// `POST /domains/{domain_id}/migrate` — migrate an existing domain onto
+/// zonemail's DNS: check readiness, copy the domain's current records into
+/// zonemail's zone (conflict-safe, never deletes), and **always** return the
+/// registrar cutover instructions plus every record still to apply by hand.
+///
+/// The NS delegation itself is a registrar operation zonemail does not
+/// automate — `cutover.automatic` is always `false` and the instructions are
+/// the normal, successful outcome. **Precondition:** the domain must be
+/// provisioned first (`POST /domains`); see `docs/DNS_MIGRATION.md`.
+#[endpoint(summary = "Migrate a domain's DNS to zonemail", responses((status_code = 200, description = "Migration report: checks, copied records, coverage and cutover instructions"), (status_code = 400, description = "Bad request"), (status_code = 404, description = "Domain not provisioned")))]
+async fn migrate_domain(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let state = depot.get_typed_mut::<AppState>().expect("AppState not found");
+    let domain_id = normalize_dns_name(&req.param::<String>("domain_id").unwrap_or_default());
+    if domain_id.is_empty() {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(ApiProblem::bad_request("domain id must not be empty")));
+        return;
+    }
+
+    // An empty body is legal: probe the current zone and report.
+    let raw: Vec<u8> = req.payload().await.map(|b| b.to_vec()).unwrap_or_default();
+    let body: MigrateRequest =
+        if raw.is_empty() || raw.iter().all(|b| b.is_ascii_whitespace()) {
+            MigrateRequest::default()
+        } else {
+            match serde_json::from_slice::<MigrateRequest>(&raw) {
+                Ok(b) => b,
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    res.render(Json(ApiProblem::validation_error(&format!(
+                        "invalid request body: {e}"
+                    ))));
+                    return;
+                }
+            }
+        };
+
+    // Precondition: the domain must be provisioned (docs/DNS_MIGRATION.md §1).
+    if Domain::get_by_id(&mut state.db, &domain_id).await.is_err() {
+        res.status_code(StatusCode::NOT_FOUND);
+        res.render(Json(ApiProblem::not_found(&format!(
+            "domain '{domain_id}' is not provisioned — create it with POST /domains before migrating (see docs/DNS_MIGRATION.md)"
+        ))));
+        return;
+    }
+    // Records need their zone to exist for the DNS listener to answer.
+    if let Err(problem) = ensure_zone(&mut state.db, &domain_id).await {
+        let status = StatusCode::from_u16(problem.status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        res.status_code(status);
+        res.render(Json(problem));
+        return;
+    }
+
+    match crate::migrate::run_migration(
+        &mut state.db,
+        &domain_id,
+        &body,
+        &state.migration_config,
+        &*state.migration_source,
+    )
+    .await
+    {
+        Ok(report) => {
+            res.status_code(StatusCode::OK);
+            res.render(Json(ApiResponse::ok(report)));
+        }
+        Err(e) => {
+            tracing::error!("dns migration failed for {domain_id}: {e}");
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(ApiProblem::server_error(
+                "failed to run the migration",
+            )));
+        }
+    }
+}
+
 /// `GET /dkim/{domain}/public-key` — the DNS TXT record carrying the public
 /// half of a domain's DKIM key: exactly what receivers fetch to verify the
 /// signatures zonemail puts on that domain's mail, and what an operator needs
@@ -2443,6 +2521,9 @@ pub fn create_router() -> Router {
                         .delete(delete_domain)
                         .push(
                             Router::with_path("mail-records").post(provision_mail_records),
+                        )
+                        .push(
+                            Router::with_path("migrate").post(migrate_domain),
                         ),
                 ),
         )

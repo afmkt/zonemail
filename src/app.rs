@@ -36,6 +36,13 @@ pub struct AppState {
     /// mail-records endpoint can push bundles to. Empty when nothing is
     /// configured — only `provider = "internal"` is available.
     pub dns_providers: std::sync::Arc<crate::dns_providers::DnsProviderRegistry>,
+    /// External I/O for `POST /domains/{id}/migrate` ([`crate::migrate`]):
+    /// RDAP registrar lookups, NS lookups and record probes. Live by default;
+    /// tests substitute a fake (no network).
+    pub migration_source: std::sync::Arc<dyn crate::migrate::MigrationSource>,
+    /// `[migration]` config backing the migrate endpoint (the public
+    /// nameserver identity for the cutover instructions).
+    pub migration_config: crate::config::MigrationConfig,
     /// DNS query counters backing `GET /metrics`.
     pub dns_metrics: std::sync::Arc<crate::dns::DnsMetrics>,
     /// Whether the API serves RFC 8484 DoH at `/dns-query` (`[dns_tls]`).
@@ -62,6 +69,8 @@ impl AppState {
             doh_enabled: config.dns_tls.doh_enabled,
             dkim: dkim_signer.clone(),
             dns_providers: crate::dns_providers::DnsProviderRegistry::build(&config.dns_providers),
+            migration_source: std::sync::Arc::new(crate::migrate::LiveMigrationSource::new()),
+            migration_config: config.migration.clone(),
         };
 
         // 3. Seed data from config (idempotent: safe to restart with the same
@@ -165,6 +174,8 @@ impl AppState {
             doh_enabled: false,
             dkim: None,
             dns_providers: std::sync::Arc::new(crate::dns_providers::DnsProviderRegistry::default()),
+            migration_source: std::sync::Arc::new(crate::migrate::LiveMigrationSource::new()),
+            migration_config: crate::config::MigrationConfig::default(),
         })
     }
 
@@ -181,6 +192,8 @@ impl AppState {
             doh_enabled: false,
             dkim: None,
             dns_providers: std::sync::Arc::new(crate::dns_providers::DnsProviderRegistry::default()),
+            migration_source: std::sync::Arc::new(crate::migrate::LiveMigrationSource::new()),
+            migration_config: crate::config::MigrationConfig::default(),
         })
     }
     /// Seed config-declared rows into the database, honoring the
