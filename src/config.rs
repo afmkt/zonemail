@@ -64,6 +64,9 @@ pub struct Config {
     pub mode: Option<BootMode>,
     #[serde(default)]
     pub auth: AuthConfig,
+    /// Per-client HTTP API rate limiting (`[rate_limit]`).
+    #[serde(default)]
+    pub rate_limit: RateLimitConfig,
     /// TLS settings for the inbound SMTP path: STARTTLS on the plaintext `smtp` port
     /// and an optional implicit-TLS (SMTPS) listener. Absent by default — an
     /// empty `[smtp_tls]` (or its omission) is exactly today's clear-text `:25`
@@ -105,6 +108,7 @@ impl Default for Config {
             mailboxes: Vec::new(),   // Vec<MailboxEntry> is empty by default
             mode: None,            // default BootMode (full) applied via resolved_mode()
             auth: AuthConfig::default(),
+            rate_limit: RateLimitConfig::default(),
              smtp_tls: SmtpTlsConfig::default(),
              outbound: OutboundTransport::default(),
             dns_config: DnsConfig::default(),
@@ -408,6 +412,58 @@ impl std::str::FromStr for KeysKind {
      }
 }
 
+
+// ===========================================================================
+// HTTP API rate limiting ([rate_limit])
+//
+// A per-client token bucket in front of the REST API. Enabled by default with
+// generous limits; excess traffic is shed with `429 Too Many Requests` before
+// any route handler — and before JWT verification — runs. See
+// `crate::rate_limit` for the enforcement point.
+// ===========================================================================
+
+/// Per-client HTTP API rate limiting. Every field defaults, so an absent
+/// `[rate_limit]` table is the same as the defaults below: on, 100 req/s per
+/// client with a burst of 200.
+///
+/// ```toml
+/// [rate_limit]
+/// enabled = true               # master switch; false = pure pass-through
+/// per_sec = 100                # token refill rate per client (requests/second)
+/// burst = 200                  # per-client token-bucket capacity
+/// trust_forwarded_for = false  # key by X-Forwarded-For (trusted proxies only)
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RateLimitConfig {
+    /// Master switch. `true` (default) => enforce the per-client token bucket;
+    /// `false` => the guard is a pure pass-through (zero behaviour change).
+    pub enabled: bool,
+    /// Token refill rate per client (requests/second). Mirrors the DNS
+    /// `[dns_server] rate_limit_per_sec` knob.
+    pub per_sec: u32,
+    /// Per-client token-bucket capacity (burst). Mirrors the DNS
+    /// `[dns_server] rate_limit_burst` knob.
+    pub burst: u32,
+    /// Identify clients by the leftmost parseable `X-Forwarded-For` hop
+    /// (then `X-Real-IP`) instead of the direct connection peer.
+    ///
+    /// **Only** enable this behind a trusted proxy that rewrites these headers:
+    /// a client that can reach the API directly would otherwise spoof its way
+    /// past the limiter by rotating `X-Forwarded-For` values.
+    pub trust_forwarded_for: bool,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            per_sec: 100,
+            burst: 200,
+            trust_forwarded_for: false,
+        }
+    }
+}
 
 // ===========================================================================
 // Inbound SMTP transport security (STARTTLS + SMTPS)
@@ -995,6 +1051,34 @@ mod tests {
         let cfg: Config = serde_json::from_str("{}").expect("defaults");
         assert!(cfg.auth.enabled, "auth must be enabled by default");
         assert!(cfg.auth.roles.is_empty());
+          }
+
+        #[test]
+    fn rate_limit_section_defaults_to_enabled() {
+        // A config with no `[rate_limit]` table is enabled by default with
+        // generous per-client limits (mirroring the DNS limiter's defaults).
+        let cfg: Config = serde_json::from_str("{}").expect("defaults");
+        assert!(cfg.rate_limit.enabled, "rate limiting must be enabled by default");
+        assert_eq!(cfg.rate_limit.per_sec, 100);
+        assert_eq!(cfg.rate_limit.burst, 200);
+        assert!(!cfg.rate_limit.trust_forwarded_for);
+          }
+
+        #[test]
+    fn rate_limit_section_parses_knobs() {
+        let json = r#"{
+            "rate_limit": {
+                "enabled": false,
+                "per_sec": 5,
+                "burst": 10,
+                "trust_forwarded_for": true
+            }
+        }"#;
+        let cfg: Config = serde_json::from_str(json).expect("rate_limit config");
+        assert!(!cfg.rate_limit.enabled);
+        assert_eq!(cfg.rate_limit.per_sec, 5);
+        assert_eq!(cfg.rate_limit.burst, 10);
+        assert!(cfg.rate_limit.trust_forwarded_for);
           }
 
         #[test]

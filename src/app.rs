@@ -25,6 +25,9 @@ pub struct AppState {
     /// The JWT authn/authz enforcer. `None`/disabled ⇒ the guard is a no-op and
     /// the API is fully open, exactly as before the feature existed.
     pub auth: std::sync::Arc<crate::auth::AuthService>,
+    /// The per-client API rate limiter (token bucket), enforced by
+    /// [`crate::rate_limit::RateLimitGuard`]. Disabled ⇒ the guard is a no-op.
+    pub rate_limit: std::sync::Arc<crate::rate_limit::ApiRateLimiter>,
     /// DNS query counters backing `GET /metrics`.
     pub dns_metrics: std::sync::Arc<crate::dns::DnsMetrics>,
     /// Whether the API serves RFC 8484 DoH at `/dns-query` (`[dns_tls]`).
@@ -38,6 +41,7 @@ impl AppState {
         let mut ctx = Self {
             db,
             auth: crate::auth::AuthService::build(&config.auth)?,
+            rate_limit: crate::rate_limit::ApiRateLimiter::new(&config.rate_limit),
             dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
             doh_enabled: config.dns_tls.doh_enabled,
         };
@@ -61,6 +65,7 @@ impl AppState {
         Ok(Self {
             db: open_db_for_url(database_url).await?,
             auth: crate::auth::AuthService::disabled(),
+            rate_limit: crate::rate_limit::ApiRateLimiter::disabled(),
             dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
             doh_enabled: false,
         })
@@ -74,6 +79,7 @@ impl AppState {
         Ok(Self {
             db: open_db(toasty_driver_turso::Turso::in_memory().concurrent_writes()).await?,
             auth: crate::auth::AuthService::disabled(),
+            rate_limit: crate::rate_limit::ApiRateLimiter::disabled(),
             dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
             doh_enabled: false,
         })

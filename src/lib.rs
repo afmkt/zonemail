@@ -6,6 +6,7 @@ pub mod auth;
 pub mod dns;
 pub mod dnssec;
 pub mod email;
+pub mod rate_limit;
 pub mod runtime;
 pub mod send;
 pub mod services;

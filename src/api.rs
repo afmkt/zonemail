@@ -1980,7 +1980,10 @@ async fn health() -> Json<ApiResponse<HealthInfo>> {
 async fn metrics(depot: &mut Depot, res: &mut Response) {
     let state = depot.get_typed_mut::<AppState>().expect("AppState not found");
     res.status_code(StatusCode::OK);
-    res.render(salvo::writing::Text::Plain(state.dns_metrics.render()));
+    let mut body = state.dns_metrics.render();
+    // API rate-limiter counter, alongside the DNS counters above.
+    body.push_str(&state.rate_limit.render_metrics());
+    res.render(salvo::writing::Text::Plain(body));
 }
 
 /// RFC 8484 DNS-over-HTTPS: `GET /dns-query?dns=<base64>` or

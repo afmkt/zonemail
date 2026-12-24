@@ -143,6 +143,30 @@ mailboxes = []
 #   #   grants = [ "mailboxes:*", "*:read" ]
 
 # ===========================================================================
+# HTTP API rate limiting.
+#
+# A per-client token bucket in front of the REST API: excess traffic is shed
+# with `429 Too Many Requests` (+ `Retry-After`) before any handler — and
+# before JWT verification — runs. ENABLED BY DEFAULT with generous limits
+# (100 req/s per client, burst 200 — the same numbers as the DNS limiter), so
+# a flood never reaches the database or the crypto. Rejections are counted at
+# `GET /metrics` (`zonemail_api_rate_limited_total`).
+#
+# Every field defaults; the table below is just the defaults spelled out.
+# Env overrides: ZONEMAIL__RATE_LIMIT__PER_SEC, ZONEMAIL__RATE_LIMIT__ENABLED, ...
+#
+# [rate_limit]
+#   enabled = true               # master switch; false = pure pass-through
+#   per_sec = 100                # token refill rate per client (requests/second)
+#   burst = 200                  # per-client token-bucket capacity
+#
+#   # Identify clients by the leftmost X-Forwarded-For hop (then X-Real-IP)
+#   # instead of the connection peer. ONLY enable behind a trusted proxy that
+#   # rewrites these headers — a directly-reachable client could otherwise
+#   # spoof X-Forwarded-For to dodge its bucket.
+#   trust_forwarded_for = false
+
+# ===========================================================================
 # Inbound SMTP transport security (STARTTLS + SMTPS).
 #
 # Omitting this table (or leaving `mode = "none"`) leaves the `smtp` listener

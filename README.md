@@ -42,6 +42,9 @@ RFC-7807-style error document, and list endpoints are paginated (`limit`/`offset
 - **Service control** (at runtime, no restart) — `GET /services`,
   `POST /services/{service}/start|stop`, `POST /services/mode`
 - **Health probe** — `GET /health`
+- **Rate limiting** — a per-client token bucket (`[rate_limit]`, on by
+  default): floods are shed with `429` + `Retry-After` before any handler —
+  and before JWT verification — runs; rejections are counted at `GET /metrics`
 - **Interactive docs** — a generated OpenAPI spec at `/doc/openapi.json` and a
   browser UI at `/doc/scalar`
 
@@ -160,7 +163,9 @@ Set expectations so you can decide whether it covers your use case:
 - **API authentication is enabled by default** (JWT bearer, default-deny;
   `health`/`doc` stay public). Boot fails closed without key material and
   roles; set `auth.enabled = false` explicitly only for local/dev use.
-  There is still **no built-in rate limiting / CSRF middleware** — protect
+  The API also has a **built-in per-client rate limiter** (`[rate_limit]`,
+  on by default — tunable `per_sec`/`burst`, `429` + `Retry-After` on excess,
+  counter at `/metrics`), but there is still **no CSRF middleware** — protect
   the (unauthenticated) SMTP port with your own firewall/proxy if exposed.
 
 ---

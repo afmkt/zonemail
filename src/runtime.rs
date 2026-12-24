@@ -81,6 +81,7 @@ impl Daemon {
         api_with_doc()
              .hoop(affix_state::inject((*self.app).clone()))
              .hoop(affix_state::inject(self.services.clone()))
+             .hoop(crate::rate_limit::RateLimitGuard::new(self.app.rate_limit.clone()))
              .hoop(crate::auth::AuthGuard::new(self.app.auth.clone()))
      }
 
