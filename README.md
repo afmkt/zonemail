@@ -118,7 +118,10 @@ RFC-7807-style error document, and list endpoints are paginated (`limit`/`offset
 - A `zonemail.toml` file (every field has a default, so an empty/missing file is
   fine) plus **environment overrides** (`ZONEMAIL__FIELD`, `__` separator).
 - **Pre-seed** at boot: domains, DNS records, and mailboxes (including
-  forwarding targets).
+  forwarding targets). Seeded rows follow the top-level `on_conflict` policy:
+  `"warning"` (default) leaves existing rows untouched and logs config drift
+  at boot; `"update"` makes the file authoritative and overwrites declared
+  fields (a mailbox's `forward_to`, a record's `ttl`). Seeding never deletes.
 - **Boot modes** (`full` = API+SMTP+DNS by default, plus `api`, `smtp`, `dns`, `off`)
   select which optional listeners start.
 

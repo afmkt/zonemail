@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, OnConflict};
 use crate::db::{Domain, Mailbox, Record, Zone};
 // use std::path::Path;
 // use tokio::fs::*;
@@ -84,11 +84,36 @@ impl AppState {
             doh_enabled: false,
         })
     }
+    /// Seed config-declared rows into the database, honoring the
+    /// [`OnConflict`](crate::config::OnConflict) policy (the top-level
+    /// `on_conflict` key). One contract for every seeded item — domains/zones,
+    /// mailboxes, DNS records:
+    ///
+    /// 1. A MISSING row is created, in both modes.
+    /// 2. An EXISTING row that differs from the config: `warning` (the
+    ///    default) leaves it untouched and logs the differing fields as a
+    ///    boot `WARN`; `update` overwrites the config-declared fields from
+    ///    the config. Identical state is a silent no-op in both modes.
+    /// 3. Seeding never DELETES, and fields the config does not declare are
+    ///    never touched. A changed KEY field (domain name, mailbox address,
+    ///    record owner name/type/value) is a different row: the seed creates
+    ///    it and the old row survives, in both modes.
+    ///
+    /// Declared (drift-comparable) fields per entity: a mailbox's
+    /// `forward_to` — only when the entry declares it (the detailed form with
+    /// an explicit `forward_to`; the bare-string form expresses no opinion and
+    /// never clears a stored target) — and a record's `ttl`. Domains/zones
+    /// declare nothing beyond their name (SOA parameters are derived
+    /// defaults), so an existing domain/zone is a no-op in both modes.
     async fn seed_from_config(
         &mut self,
         config: &Config,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // Seed Domains
+        let on_conflict = config.on_conflict;
+
+        // Seed Domains — create-if-missing only: a domain/zone declares no
+        // config fields beyond its name (the key), so there is nothing for
+        // `on_conflict` to drift-apply; an existing row is a silent no-op.
         for domain_id in &config.domains {
             let normalized = crate::db::normalize_dns_name(domain_id);
             if Domain::get_by_id(&mut self.db, &normalized).await.is_err() {
@@ -117,45 +142,124 @@ impl AppState {
             }
         }
 
-          // Seed Mailboxes
+        // Seed Mailboxes — `forward_to` is the entity's only declared field,
+        // and only when the entry states it.
         for entry in &config.mailboxes {
-            if let Ok(mut mailbox) = Mailbox::try_from(entry.address()) {
-                   // Normalize to lowercase so the open-relay check in `handle_rcpt`
-                   // (which lowercases the incoming address) matches provisioned mailboxes
-                   // regardless of the case used in config.
-                 mailbox.id = mailbox.id.to_lowercase();
-                 let exists = Mailbox::get_by_id(&mut self.db, &mailbox.id).await.is_ok();
-                 if !exists {
-                     toasty::create!(Mailbox {
-                         id: mailbox.id,
-                         domain_id: mailbox.domain_id,
-                         forward_to: entry.forward_to().map(String::from),
-                       })
-                       .exec(&mut self.db)
-                       .await?;
-                     info!(
-                          "Seeded mailbox: {} (forward_to: {:?})",
-                        entry.address(), entry.forward_to()
-                       );
-                   }
-               }
-           }
-        // Seed DNS Records — idempotent, like domains/mailboxes above: a
-        // record whose (domain_id, record_type, value) triple already exists
-        // (from a previous boot, or the API) is skipped instead of failing on
-        // the unique constraint. Seeding never updates an existing row, so a
-        // config change to `ttl` takes effect only via PATCH /records.
+            if let Ok(mailbox) = Mailbox::try_from(entry.address()) {
+                // Normalize to lowercase so the open-relay check in `handle_rcpt`
+                // (which lowercases the incoming address) matches provisioned
+                // mailboxes regardless of the case used in config.
+                let mailbox_id = mailbox.id.to_lowercase();
+                match Mailbox::get_by_id(&mut self.db, &mailbox_id).await {
+                    Ok(mut existing) => {
+                        let Some(cfg_forward) = entry.forward_to() else {
+                            // No opinion declared (bare form / omitted): the
+                            // stored row is never touched in either mode.
+                            continue;
+                        };
+                        if existing.forward_to.as_deref() == Some(cfg_forward) {
+                            continue; // Identical state: silent no-op.
+                        }
+                        let drift = format!(
+                            "forward_to {:?} -> {:?} (config)",
+                            existing.forward_to.as_deref().unwrap_or("none"),
+                            cfg_forward
+                        );
+                        match on_conflict {
+                            OnConflict::Warning => {
+                                warn!(
+                                    mailbox = %mailbox_id,
+                                    drifted = %drift,
+                                    "mailbox seed entry matches an existing row but \
+                                     the config has drifted — on_conflict = \"warning\" \
+                                     (the default) does NOT apply config edits; set \
+                                     on_conflict = \"update\", or PATCH/DELETE the \
+                                     mailbox via the API and restart, to apply"
+                                );
+                            }
+                            OnConflict::Update => {
+                                let new_forward = Some(cfg_forward.to_string());
+                                toasty::update! {
+                                    existing { forward_to: new_forward }
+                                }
+                                .exec(&mut self.db)
+                                .await?;
+                                info!(
+                                    mailbox = %mailbox_id,
+                                    drifted = %drift,
+                                    "mailbox seed: on_conflict = \"update\" — applied \
+                                     the config to the existing row"
+                                );
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        toasty::create!(Mailbox {
+                            id: mailbox_id.clone(),
+                            domain_id: mailbox.domain_id,
+                            forward_to: entry.forward_to().map(String::from),
+                        })
+                        .exec(&mut self.db)
+                        .await?;
+                        info!(
+                            "Seeded mailbox: {mailbox_id} (forward_to: {:?})",
+                            entry.forward_to()
+                        );
+                    }
+                }
+            }
+        }
+
+        // Seed DNS Records — the key fields are (domain_id, owner name,
+        // record_type, value); `ttl` is the only declared non-key field
+        // (`zone_id` is derived from `domain_id`). An existing match follows
+        // `on_conflict`; a changed key field is a different record and is
+        // created alongside the old row. Seeding never deletes.
         for record_dto in &config.records {
             let record: Record = record_dto.into();
             let domain_id = record.domain_id.clone();
             let existing = toasty::query!(Record filter .domain_id == #domain_id)
                 .exec(&mut self.db)
                 .await?;
-            if existing.iter().any(|r| {
+            if let Some(mut matched) = existing.into_iter().find(|r| {
                 crate::db::record_owner_name(r) == record.name
                     && r.record_type == record.record_type
                     && r.value == record.value
             }) {
+                if matched.ttl != record.ttl {
+                    let drift = format!("ttl {} -> {} (config)", matched.ttl, record.ttl);
+                    let name = matched.name.clone();
+                    let record_type = matched.record_type;
+                    match on_conflict {
+                        OnConflict::Warning => {
+                            warn!(
+                                record = %name,
+                                record_type = ?record_type,
+                                drifted = %drift,
+                                "record seed entry matches an existing row but \
+                                 the config has drifted — on_conflict = \"warning\" \
+                                 (the default) does NOT apply config edits; set \
+                                 on_conflict = \"update\", or PATCH/DELETE the \
+                                 record via the API and restart, to apply"
+                            );
+                        }
+                        OnConflict::Update => {
+                            let new_ttl = record.ttl;
+                            toasty::update! {
+                                matched { ttl: new_ttl }
+                            }
+                            .exec(&mut self.db)
+                            .await?;
+                            info!(
+                                record = %name,
+                                record_type = ?record_type,
+                                drifted = %drift,
+                                "record seed: on_conflict = \"update\" — applied \
+                                 the config to the existing row"
+                            );
+                        }
+                    }
+                }
                 continue;
             }
             toasty::create!(Record {
@@ -385,5 +489,126 @@ mod tests {
         state.seed_from_config(&cfg).await.expect("second seed is idempotent");
         let rows = toasty::query!(Record).exec(&mut state.db).await.unwrap();
         assert_eq!(rows.len(), 1, "exactly one record after two seeds");
+    }
+
+    // --- on_conflict seed contract -------------------------------------------
+
+    /// Seed `cfg`, then read the stored `forward_to` of `mailbox_id` back.
+    async fn stored_forward(state: &mut AppState, mailbox_id: &str) -> Option<String> {
+        Mailbox::get_by_id(&mut state.db, mailbox_id)
+            .await
+            .expect("mailbox row")
+            .forward_to
+    }
+
+    /// A config with one detailed-form mailbox forwarded to `forward`.
+    fn forwarded_mailbox_cfg(forward: Option<&str>) -> Config {
+        let mut cfg = Config::default();
+        cfg.mailboxes = vec![crate::config::MailboxEntry::Detailed {
+            id: "user@example.com".to_string(),
+            forward_to: forward.map(String::from),
+        }];
+        cfg
+    }
+
+    #[tokio::test]
+    async fn seed_warning_mode_leaves_existing_mailbox_forward_untouched() {
+        let mut state = AppState::connect_in_memory().await.unwrap();
+        state
+            .seed_from_config(&forwarded_mailbox_cfg(Some("first@example.org")))
+            .await
+            .unwrap();
+
+        let mut cfg = forwarded_mailbox_cfg(Some("second@example.org"));
+        cfg.on_conflict = OnConflict::Warning;
+        state.seed_from_config(&cfg).await.unwrap();
+
+        assert_eq!(
+            stored_forward(&mut state, "user@example.com").await.as_deref(),
+            Some("first@example.org"),
+            "warning mode must not apply config drift"
+        );
+    }
+
+    #[tokio::test]
+    async fn seed_update_mode_applies_mailbox_forward_drift() {
+        let mut state = AppState::connect_in_memory().await.unwrap();
+        state
+            .seed_from_config(&forwarded_mailbox_cfg(Some("first@example.org")))
+            .await
+            .unwrap();
+
+        let mut cfg = forwarded_mailbox_cfg(Some("second@example.org"));
+        cfg.on_conflict = OnConflict::Update;
+        state.seed_from_config(&cfg).await.unwrap();
+
+        assert_eq!(
+            stored_forward(&mut state, "user@example.com").await.as_deref(),
+            Some("second@example.org"),
+            "update mode must overwrite the declared field from config"
+        );
+    }
+
+    #[tokio::test]
+    async fn seed_bare_form_never_clears_stored_forward() {
+        // The bare-string form declares no `forward_to`: even in update mode
+        // it must not clear a target set by an earlier detailed-form seed.
+        let mut state = AppState::connect_in_memory().await.unwrap();
+        state
+            .seed_from_config(&forwarded_mailbox_cfg(Some("first@example.org")))
+            .await
+            .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.on_conflict = OnConflict::Update;
+        cfg.mailboxes = vec![crate::config::MailboxEntry::Simple("user@example.com".to_string())];
+        state.seed_from_config(&cfg).await.unwrap();
+
+        assert_eq!(
+            stored_forward(&mut state, "user@example.com").await.as_deref(),
+            Some("first@example.org"),
+            "a bare-form entry expresses no opinion and must not clear forward_to"
+        );
+    }
+
+    /// A config with one apex A record at `ttl`.
+    fn record_cfg(ttl: u32) -> Config {
+        let mut cfg = Config::default();
+        cfg.records = vec![crate::db::RecordDTO {
+            domain_id: "example.com".to_string(),
+            name: None,
+            record_type: crate::db::RecordType::A,
+            value: "1.2.3.4".to_string(),
+            ttl,
+        }];
+        cfg
+    }
+
+    #[tokio::test]
+    async fn seed_update_mode_applies_record_ttl_drift() {
+        let mut state = AppState::connect_in_memory().await.unwrap();
+        state.seed_from_config(&record_cfg(60)).await.unwrap();
+
+        let mut cfg = record_cfg(300);
+        cfg.on_conflict = OnConflict::Update;
+        state.seed_from_config(&cfg).await.unwrap();
+
+        let rows = toasty::query!(Record).exec(&mut state.db).await.unwrap();
+        assert_eq!(rows.len(), 1, "ttl drift must update in place, not duplicate");
+        assert_eq!(rows[0].ttl, 300, "update mode must apply the config ttl");
+    }
+
+    #[tokio::test]
+    async fn seed_warning_mode_leaves_record_ttl_untouched() {
+        let mut state = AppState::connect_in_memory().await.unwrap();
+        state.seed_from_config(&record_cfg(60)).await.unwrap();
+
+        let mut cfg = record_cfg(300);
+        cfg.on_conflict = OnConflict::Warning;
+        state.seed_from_config(&cfg).await.unwrap();
+
+        let rows = toasty::query!(Record).exec(&mut state.db).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ttl, 60, "warning mode must not apply config drift");
     }
 }

@@ -41,6 +41,23 @@ mode = "full"
 # `turso:` file or PostgreSQL.
 database_url = "turso:zonemail.db"
 
+# Seed-data conflict policy: what happens when a row declared below
+# (domains / records / mailboxes) already exists in the database.
+#
+#   on_conflict = "warning"   (default) existing rows are left untouched and
+#                             config drift is logged at boot as a WARN
+#   on_conflict = "update"    the config file is authoritative: declared fields
+#                             (a mailbox's forward_to, a record's ttl) are
+#                             overwritten from the file on every boot
+#
+# One contract for every seeded item: missing rows are created in both modes;
+# seeding never deletes; fields the config does not declare are never touched;
+# a changed KEY field (domain name, mailbox address, record name/type/value)
+# is a different row — the seed creates it and the old row survives.
+# Env override: ZONEMAIL__ON_CONFLICT=update
+#
+# on_conflict = "warning"
+
 # Domains this instance provisions.
 domains = []
 

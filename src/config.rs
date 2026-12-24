@@ -45,6 +45,42 @@ impl MailboxEntry {
      }
 }
 
+/// What a seed entry does when its row already exists — the
+/// `ON CONFLICT`-style policy knob (SQL's `DO UPDATE` / `DO NOTHING`
+/// analogue), set once at the top level of `zonemail.toml` and applied
+/// uniformly to every item seeded from the config: domains/zones, mailboxes,
+/// and DNS records.
+///
+/// One contract, no per-item exceptions:
+///
+/// 1. A MISSING row is created, in both modes.
+/// 2. An EXISTING row that differs from the config: `warning` (the default)
+///    leaves it untouched and logs the differing fields as a boot `WARN`;
+///    `update` overwrites the config-declared fields from the config.
+///    Identical state is a silent no-op in both modes.
+/// 3. Seeding never DELETES, and fields the config does not declare are
+///    never touched — in either mode. A changed KEY field (a domain name, a
+///    mailbox address, a record's owner name/type/value) is a different row —
+///    the seed creates it and the old row survives, in both modes.
+///
+/// The config-declared (drift-comparable) fields per entity: a mailbox's
+/// `forward_to` — only when the entry declares it (the detailed form with an
+/// explicit `forward_to`; the bare-string form expresses no opinion and never
+/// clears a stored target) — and a record's `ttl`. Domains/zones declare
+/// nothing beyond their name (SOA parameters are derived defaults), so an
+/// existing domain/zone is a no-op in both modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnConflict {
+    /// The config file is authoritative: an existing row's config-declared
+    /// fields are overwritten from the config on every boot.
+    Update,
+    /// The existing row wins: left untouched, and config drift is logged as a
+    /// boot `WARN` naming the differing fields. The default.
+    #[default]
+    Warning,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -56,6 +92,12 @@ pub struct Config {
     pub domains: Vec<String>,
     pub records: Vec<RecordDTO>,
     pub mailboxes: Vec<MailboxEntry>,
+    /// Seed-data conflict policy (the top-level `on_conflict` key): what
+    /// happens when a row declared in `domains`/`records`/`mailboxes` already
+    /// exists. `"warning"` (default) leaves existing rows untouched and logs
+    /// drift at boot; `"update"` makes the config file authoritative.
+    /// See [`OnConflict`].
+    pub on_conflict: OnConflict,
       /// Which controllable listeners to bring up at boot
       /// (`full`/`api`/`smtp`/`dns`/`off`). `None` means "use the default",
       /// which is `full` (API + inbound SMTP + DNS) — the historical always-on
@@ -106,6 +148,7 @@ impl Default for Config {
             domains: Vec::new(),
             records: Vec::new(),
             mailboxes: Vec::new(),   // Vec<MailboxEntry> is empty by default
+            on_conflict: OnConflict::default(),
             mode: None,            // default BootMode (full) applied via resolved_mode()
             auth: AuthConfig::default(),
             rate_limit: RateLimitConfig::default(),
@@ -1051,6 +1094,20 @@ mod tests {
         let cfg: Config = serde_json::from_str("{}").expect("defaults");
         assert!(cfg.auth.enabled, "auth must be enabled by default");
         assert!(cfg.auth.roles.is_empty());
+          }
+
+        #[test]
+    fn on_conflict_defaults_to_warning_and_parses_lowercase() {
+        // The platform key defaults to `warning` (existing rows win), and
+        // both documented spellings parse.
+        let cfg: Config = serde_json::from_str("{}").expect("defaults");
+        assert_eq!(cfg.on_conflict, OnConflict::Warning);
+        let cfg: Config = serde_json::from_str(r#"{ "on_conflict": "warning" }"#).expect("parse");
+        assert_eq!(cfg.on_conflict, OnConflict::Warning);
+        let cfg: Config = serde_json::from_str(r#"{ "on_conflict": "update" }"#).expect("parse");
+        assert_eq!(cfg.on_conflict, OnConflict::Update);
+        // An unknown policy is a boot error, not a silent fallback.
+        assert!(serde_json::from_str::<Config>(r#"{ "on_conflict": "merge" }"#).is_err());
           }
 
         #[test]
