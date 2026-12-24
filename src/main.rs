@@ -68,6 +68,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //    `JoinHandle`, so a panic is captured here as `Err` rather than unwinding
     //    (and killing) the supervisor loop itself.
     let db = daemon.app().db.clone();
+    // The DKIM signer for the delivery worker (`None` ⇒ mail flows unsigned).
+    let dkim = daemon.app().dkim.clone();
     let outbound = tokio::spawn(async move {
         loop {
             let outcome = tokio::spawn(run_outbound_worker(
@@ -75,6 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 OutboundWorkerConfig {
                     transport: outbound_transport.clone(),
                     submission_port: outbound_submission_port,
+                    dkim: dkim.clone(),
                     ..Default::default()
                 },
             ))

@@ -120,6 +120,10 @@ pub struct Config {
      /// `submission_port` (`:25`). See [`OutboundTransport`].
      #[serde(default)]
     pub outbound: OutboundTransport,
+    /// DKIM signing of outbound mail ([`DkimConfig`]). Inert without
+    /// `[[dkim.keys]]` entries.
+    #[serde(default)]
+    pub dkim: DkimConfig,
     /// DNS server posture: AXFR allowlist, concurrency bound, per-source rate
     /// limiting, optional TSIG. Absent by default — loopback-only AXFR, 256
     /// concurrent handlers, 100 req/s per source. See [`DnsConfig`].
@@ -153,6 +157,7 @@ impl Default for Config {
             rate_limit: RateLimitConfig::default(),
              smtp_tls: SmtpTlsConfig::default(),
              outbound: OutboundTransport::default(),
+            dkim: DkimConfig::default(),
             dns_config: DnsConfig::default(),
             dns_tls: DnsTlsConfig::default(),
             dnssec: DnssecConfig::default(),
@@ -322,9 +327,11 @@ impl Default for AuthConfig {
 
 impl AuthConfig {
       /// The resources that stay public by default. Exposed for testing and as the
-      /// fallback the guard uses when config omits `public`.
+      /// fallback the guard uses when config omits `public`. `dkim` is public
+      /// because `GET /dkim/{domain}/public-key` serves key material that DNS
+      /// publishes world-readable anyway.
     pub fn default_public() -> Vec<String> {
-      ["health", "doc", "metrics"].into_iter().map(String::from).collect()
+      ["health", "doc", "metrics", "dkim"].into_iter().map(String::from).collect()
      }
 }
 
@@ -468,6 +475,76 @@ impl std::str::FromStr for KeysKind {
               )),
        }
      }
+}
+
+
+// ===========================================================================
+// DKIM outbound signing ([dkim])
+//
+// RFC 6376 signing of every outbound message, applied in the delivery worker
+// (`crate::send::deliver_hosts`) — see `crate::dkim` for the pipeline. Keys
+// are per sending domain (`d=` = the From header's domain, keeping the
+// signature DMARC-aligned); the public half is published as a TXT record —
+// seeded into zones zonemail itself serves, logged for third-party DNS.
+// Inert by default in effect: with no `[[dkim.keys]]` entries nothing is
+// signed and no key is ever generated.
+// ===========================================================================
+
+/// One `[[dkim.keys]]` entry: the signing key for a single sending domain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DkimKeyConfig {
+    /// The signing domain (`d=` tag). Matched case-insensitively against the
+    /// From header domain of outbound messages.
+    pub domain: String,
+    /// PKCS#8 PEM private key (the same shape as `[smtp_tls]`). Omitted ⇒
+    /// `<key_dir>/<domain>.pem`; a file that does not exist is generated
+    /// (RSA-2048) and persisted there on first use. A file that exists but
+    /// will not parse is an error — it is never silently replaced.
+    #[serde(default)]
+    pub key_path: Option<String>,
+    /// Selector (`s=` tag), the `<selector>._domainkey` DNS label prefix.
+    /// Omitted ⇒ the global `[dkim] selector`.
+    #[serde(default)]
+    pub selector: Option<String>,
+}
+
+/// `[dkim]` — DKIM signing of outbound mail. Every field defaults; an absent
+/// table means "no DKIM keys configured", which is inert (mail flows unsigned,
+/// exactly as before the feature existed).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DkimConfig {
+    /// Master switch. `true` by default — harmless while no `[[dkim.keys]]`
+    /// entries exist, and once they do, signing is what you asked for.
+    pub enabled: bool,
+    /// Default selector (`s=` tag) for keys that do not set their own.
+    pub selector: String,
+    /// Directory for auto-generated keys (`<key_dir>/<domain>.pem` when a
+    /// key entry omits `key_path`). Mount it as a volume in containers:
+    /// losing the private key orphans every published TXT record.
+    pub key_dir: String,
+    /// Fail boot when a configured key is missing/unreadable, instead of WARN
+    /// + sending that domain's mail unsigned.
+    pub strict: bool,
+    /// Seed the public TXT record into zones zonemail itself serves. Domains
+    /// whose DNS lives elsewhere are only logged (zonemail cannot publish
+    /// into a third-party provider).
+    pub publish: bool,
+    /// One entry per sending domain.
+    pub keys: Vec<DkimKeyConfig>,
+}
+
+impl Default for DkimConfig {
+    fn default() -> Self {
+        DkimConfig {
+            enabled: true,
+            selector: "zonemail".to_string(),
+            key_dir: "dkim".to_string(),
+            strict: false,
+            publish: true,
+            keys: Vec::new(),
+        }
+    }
 }
 
 
@@ -1155,6 +1232,43 @@ mod tests {
         assert_eq!(cfg.rate_limit.burst, 10);
         assert!(cfg.rate_limit.trust_forwarded_for);
           }
+
+        #[test]
+    fn dkim_section_defaults_and_parses() {
+        // No `[dkim]` table: enabled but inert (no keys) — mail flows unsigned,
+        // exactly as before the feature existed.
+        let cfg: Config = serde_json::from_str("{}").expect("defaults");
+        assert!(cfg.dkim.enabled);
+        assert!(cfg.dkim.keys.is_empty());
+        assert_eq!(cfg.dkim.selector, "zonemail");
+        assert!(cfg.dkim.publish);
+        assert!(!cfg.dkim.strict);
+        // The public-key endpoint resource is public by default (world-readable
+        // key material, mirrored from DNS).
+        assert!(AuthConfig::default_public().contains(&"dkim".to_string()));
+
+        // Full table: per-key selector override, global fallback, strict mode.
+        let json = r#"{
+            "dkim": {
+                "selector": "s2026",
+                "key_dir": "/etc/zonemail/dkim",
+                "strict": true,
+                "keys": [
+                    { "domain": "example.com" },
+                    { "domain": "other.com", "key_path": "/k/other.pem", "selector": "old" }
+                ]
+            }
+        }"#;
+        let cfg: Config = serde_json::from_str(json).expect("dkim config");
+        assert_eq!(cfg.dkim.keys.len(), 2);
+        assert_eq!(cfg.dkim.keys[0].domain, "example.com");
+        assert!(cfg.dkim.keys[0].key_path.is_none());
+        assert!(cfg.dkim.keys[0].selector.is_none());
+        assert_eq!(cfg.dkim.keys[1].selector.as_deref(), Some("old"));
+        assert_eq!(cfg.dkim.keys[1].key_path.as_deref(), Some("/k/other.pem"));
+        assert!(cfg.dkim.strict);
+        assert_eq!(cfg.dkim.key_dir, "/etc/zonemail/dkim");
+    }
 
         #[test]
     fn outbound_submission_port_parses_and_resolves() {

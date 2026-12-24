@@ -92,6 +92,15 @@ RFC-7807-style error document, and list endpoints are paginated (`limit`/`offset
   single authenticated upstream instead of per-recipient MX. Omitting `[outbound]`
   is exactly the historical clear-text, unauthenticated MX-to-MX handoff — see
   `zonemail.example.toml`.
+- **DKIM signing (RFC 6376)** via `[dkim]`: per-sending-domain keys (`d=` is
+  the From domain, so signatures stay DMARC-aligned), `rsa-sha256` with
+  relaxed/relaxed canonicalization, signed once per delivery attempt (the
+  stored copy stays unsigned; retries re-sign with the current key). Keys are
+  generated and persisted on first use if absent; the public TXT is auto-seeded
+  into zones zonemail serves and served at `GET /dkim/{domain}/public-key` for
+  third-party DNS. A missing key never blocks mail (WARN + `/metrics`
+  counters; `strict = true` makes it a boot failure). Inert until a
+  `[[dkim.keys]]` entry exists.
 
 ### DNS
 

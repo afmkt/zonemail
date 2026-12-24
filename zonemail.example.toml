@@ -309,6 +309,47 @@ mailboxes = []
 #    #             password_env = "ZONEMAIL_SMTP_PASS" }
 
 # ===========================================================================
+# DKIM outbound signing (RFC 6376).
+#
+# With a `[[dkim.keys]]` entry for a domain, every outbound message for that
+# domain is signed at delivery time: a `DKIM-Signature` header is prepended
+# before the handoff to the recipient's MX or the `[outbound]` relay. The
+# signing domain (`d=`) is the From header's domain, which keeps the signature
+# DMARC-aligned. The stored message copy (API / inbox views) stays unsigned,
+# and retries re-sign with the current key (rotation-safe).
+#
+# Inert by default: no keys => no signing, no key files, mail flows exactly
+# as before.
+#
+# [dkim]
+#   enabled = true               # master switch (harmless while no keys exist)
+#   selector = "zonemail"        # default `s=` tag; rotating keys = new
+#                                # selector + re-publish the TXT under it
+#   key_dir = "dkim"             # where generated keys are persisted
+#   strict = false               # true => boot FAILS on a missing/unreadable
+#                                # key (default: WARN + that domain unsigned)
+#   publish = true               # seed the public TXT into zones zonemail
+#                                # serves; third-party-DNS domains get the
+#                                # exact record logged at boot instead
+#
+#   # One entry per sending domain. The plumbing is automated:
+#   #   * an existing `key_path` is loaded (PKCS#8 PEM, the `[smtp_tls]` shape)
+#   #   * a missing file => an RSA-2048 keypair is generated and persisted
+#   #     (mode 0600) — a fresh setup only needs the entry to start signing
+#   #   * the public half (`<selector>._domainkey.<domain>` TXT
+#   #     `v=DKIM1; k=rsa; p=<base64 SPKI>`) is auto-seeded into your own
+#   #     zones, logged otherwise, and always served at
+#   #     `GET /dkim/{domain}/public-key` (public: world-readable material)
+#   # In containers, mount `key_dir` as a volume: losing the private key
+#   # orphans every published TXT (signatures stop verifying).
+#
+#   # [[dkim.keys]]
+#   #   domain = "example.com"
+#   #   key_path = "/etc/zonemail/dkim/example.com.pem"  # optional; defaults to
+#   #                                                    # key_dir/<domain>.pem
+#   #   selector = "2026"          # optional per-domain override
+
+# ===========================================================================
 # DNS server posture ([dns_server]). Defaults: AXFR loopback-only, 256
 # concurrent handlers, 100 req/s per source IP (burst 200).
 # ===========================================================================

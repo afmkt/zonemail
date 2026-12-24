@@ -1983,7 +1983,43 @@ async fn metrics(depot: &mut Depot, res: &mut Response) {
     let mut body = state.dns_metrics.render();
     // API rate-limiter counter, alongside the DNS counters above.
     body.push_str(&state.rate_limit.render_metrics());
+    // DKIM signing counters (present only when keys are configured).
+    if let Some(dkim) = &state.dkim {
+        body.push_str(&dkim.render_metrics());
+    }
     res.render(salvo::writing::Text::Plain(body));
+}
+
+/// `GET /dkim/{domain}/public-key` — the DNS TXT record carrying the public
+/// half of a domain's DKIM key: exactly what receivers fetch to verify the
+/// signatures zonemail puts on that domain's mail, and what an operator needs
+/// when the zone lives at a third-party DNS provider. Public by design: it is
+/// world-readable key material mirrored from DNS. 404 when the domain has no
+/// configured key (or DKIM is disabled/unconfigured).
+#[endpoint(summary = "DKIM public key", responses((status_code = 200, description = "The public-key TXT record"), (status_code = 404, description = "No DKIM key for this domain")))]
+async fn dkim_public_key(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let state = depot.get_typed_mut::<AppState>().expect("AppState not found");
+    let domain = req.param::<String>("domain").unwrap_or_default();
+    match state.dkim.as_ref().and_then(|d| d.lookup(&domain)) {
+        Some(key) => {
+            let payload = serde_json::json!({
+                "domain": key.domain,
+                "selector": key.selector,
+                "record": key.record_name(),
+                "fqdn": format!("{}.{}", key.record_name(), key.domain),
+                "record_type": "TXT",
+                "value": key.txt_record(),
+            });
+            res.status_code(StatusCode::OK);
+            res.render(Json(ApiResponse::ok(payload)));
+        }
+        None => {
+            res.status_code(StatusCode::NOT_FOUND);
+            res.render(Json(ApiProblem::not_found(
+                "no DKIM key configured for this domain",
+            )));
+        }
+    }
 }
 
 /// RFC 8484 DNS-over-HTTPS: `GET /dns-query?dns=<base64>` or
@@ -2201,6 +2237,8 @@ pub fn create_router() -> Router {
         // Health
         .push(Router::with_path("health").get(health))
         .push(Router::with_path("metrics").get(metrics))
+        // DKIM public-key lookup (public: world-readable key material).
+        .push(Router::with_path("dkim/{domain}/public-key").get(dkim_public_key))
         // DNS-over-HTTPS (RFC 8484), gated on [dns_tls] doh_enabled
         .push(Router::with_path("dns-query").get(dns_query).post(dns_query))
         // Domain CRUD

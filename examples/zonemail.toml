@@ -55,6 +55,20 @@ host = "mailpit" # the compose service; plain SMTP on 1025, no credentials
 port = 1025
 
 # ---------------------------------------------------------------------------
+# DKIM: sign every outbound message from example.com at delivery time. The
+# RSA-2048 key is generated on first boot into the zonemail_data volume
+# (/app/data/dkim — persisted, so signatures keep verifying across restarts)
+# and its public TXT is seeded into the demo zone automatically. Check it:
+#   curl -s http://localhost:8081/dkim/example.com/public-key
+#   dig @localhost -p 5354 TXT zonemail._domainkey.example.com
+# ---------------------------------------------------------------------------
+[dkim]
+key_dir = "/app/data/dkim"
+
+[[dkim.keys]]
+domain = "example.com"
+
+# ---------------------------------------------------------------------------
 # API auth: janux-minted JWTs, verified OFFLINE against janux's JWKS. There is
 # no per-request dependency on janux - a janux outage does not take the API
 # down until the cached key set goes stale (fail_closed below). Enabled by

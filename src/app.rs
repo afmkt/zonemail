@@ -28,6 +28,10 @@ pub struct AppState {
     /// The per-client API rate limiter (token bucket), enforced by
     /// [`crate::rate_limit::RateLimitGuard`]. Disabled ⇒ the guard is a no-op.
     pub rate_limit: std::sync::Arc<crate::rate_limit::ApiRateLimiter>,
+    /// DKIM signer for outbound mail ([`crate::dkim::DkimSigner`]). `None` ⇒
+    /// no keys configured: mail flows unsigned, exactly as before the feature
+    /// existed. Backs `GET /dkim/{domain}/public-key` and `GET /metrics`.
+    pub dkim: Option<std::sync::Arc<crate::dkim::DkimSigner>>,
     /// DNS query counters backing `GET /metrics`.
     pub dns_metrics: std::sync::Arc<crate::dns::DnsMetrics>,
     /// Whether the API serves RFC 8484 DoH at `/dns-query` (`[dns_tls]`).
@@ -38,19 +42,102 @@ impl AppState {
     pub async fn init(config: &Config) -> Result<Self, Box<dyn std::error::Error>> {
         let db = open_db_for_url(&config.database_url).await?;
 
+        // DKIM signer (RFC 6376): loads or generates the keys from `[dkim]`.
+        // `strict = true` turns an unusable key into this boot error; otherwise
+        // the affected domains simply send unsigned (WARN + `/metrics` counters).
+        let dkim_signer = crate::dkim::DkimSigner::build(&config.dkim)?;
+        if let Some(signer) = &dkim_signer {
+            info!("DKIM signing enabled for {} domain(s)", signer.domain_count());
+        }
+
         let mut ctx = Self {
             db,
             auth: crate::auth::AuthService::build(&config.auth)?,
             rate_limit: crate::rate_limit::ApiRateLimiter::new(&config.rate_limit),
             dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
             doh_enabled: config.dns_tls.doh_enabled,
+            dkim: dkim_signer.clone(),
         };
 
         // 3. Seed data from config (idempotent: safe to restart with the same
         //    `domains`/`records`/`mailboxes` in the config file).
         ctx.seed_from_config(config).await?;
 
+        // 4. Publish each DKIM key's public half: TXT seeded into the zones
+        //    zonemail serves itself, exact record logged for third-party DNS.
+        if let Some(signer) = &dkim_signer {
+            Self::publish_dkim_keys(&mut ctx.db, signer, config.dkim.publish).await?;
+        }
+
         Ok(ctx)
+    }
+
+    /// Publish each DKIM key's public half as the `<selector>._domainkey` TXT
+    /// record: seeded (idempotently) into zones zonemail itself serves and —
+    /// for domains whose DNS lives at a third party, where zonemail cannot
+    /// publish — logged verbatim so the operator can copy it into their
+    /// provider. A stored TXT that *differs* from the configured key is left
+    /// in place with a WARN: rotation is an operator action, never a silent
+    /// overwrite of what receivers currently validate against.
+    async fn publish_dkim_keys(
+        db: &mut toasty::Db,
+        signer: &crate::dkim::DkimSigner,
+        publish: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for key in signer.keys() {
+            let name = key.record_name();
+            let value = key.txt_record();
+            let serves_zone = Zone::get_by_id(db, &key.domain).await.is_ok();
+            if !serves_zone {
+                info!(
+                    "{} is not an authoritative zone here — publish at your DNS \
+                     provider: {}.{} TXT \"{}\"",
+                    key.domain, name, key.domain, value
+                );
+                continue;
+            }
+            if !publish {
+                tracing::debug!(
+                    domain = %key.domain,
+                    "dkim.publish = false; the DKIM TXT was not seeded"
+                );
+                continue;
+            }
+            let query_domain = key.domain.clone();
+            let existing = toasty::query!(Record filter .domain_id == #query_domain)
+                .exec(db)
+                .await?;
+            let stored = existing
+                .iter()
+                .find(|r| {
+                    crate::db::record_owner_name(r) == name
+                        && r.record_type == crate::db::RecordType::TXT
+                });
+            match stored {
+                Some(r) if r.value == value => {} // identical: no-op
+                Some(_) => warn!(
+                    domain = %key.domain,
+                    record = %name,
+                    "an existing DKIM TXT differs from the configured key — leaving it \
+                     in place (if you rotated keys, DELETE the old record and POST the \
+                     new one via /records)"
+                ),
+                None => {
+                    toasty::create!(Record {
+                        domain_id: key.domain.clone(),
+                        name: name.clone(),
+                        zone_id: key.domain.clone(),
+                        record_type: crate::db::RecordType::TXT,
+                        value,
+                        ttl: 3600,
+                    })
+                    .exec(db)
+                    .await?;
+                    info!("Seeded DKIM TXT: {name}");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Open a database at `database_url` and ensure the application schema
@@ -68,6 +155,7 @@ impl AppState {
             rate_limit: crate::rate_limit::ApiRateLimiter::disabled(),
             dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
             doh_enabled: false,
+            dkim: None,
         })
     }
 
@@ -82,6 +170,7 @@ impl AppState {
             rate_limit: crate::rate_limit::ApiRateLimiter::disabled(),
             dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
             doh_enabled: false,
+            dkim: None,
         })
     }
     /// Seed config-declared rows into the database, honoring the
@@ -610,5 +699,84 @@ mod tests {
         let rows = toasty::query!(Record).exec(&mut state.db).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].ttl, 60, "warning mode must not apply config drift");
+    }
+
+    /// The turnkey DKIM publication path: a key for a zone zonemail serves gets
+    /// its public TXT seeded exactly once (a second pass — a restart — must not
+    /// duplicate it), and the seeded value is the key's publishable record.
+    #[tokio::test]
+    async fn publish_dkim_keys_seeds_the_public_txt_once() {
+        let mut db = AppState::connect_in_memory().await.unwrap().db;
+
+        // A domain + zone we serve, mirroring what seeding creates.
+        let normalized = crate::db::normalize_dns_name("example.com");
+        toasty::create!(Domain { id: normalized.clone() })
+            .exec(&mut db)
+            .await
+            .unwrap();
+        let zone = Zone::defaults_for(&normalized);
+        toasty::create!(Zone {
+            id: zone.id,
+            mname: zone.mname,
+            rname: zone.rname,
+            serial: zone.serial,
+            refresh: zone.refresh,
+            retry: zone.retry,
+            expire: zone.expire,
+            minimum: zone.minimum,
+            ttl: zone.ttl,
+        })
+        .exec(&mut db)
+        .await
+        .unwrap();
+
+        // A config-side key for that domain; the RSA key is generated in a
+        // temp dir by `DkimSigner::build` (the hybrid key lifecycle).
+        let dir = std::env::temp_dir()
+            .join(format!("zonemail-publish-dkim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut dkim_cfg = crate::config::DkimConfig::default();
+        dkim_cfg.key_dir = dir.to_string_lossy().into_owned();
+        dkim_cfg.keys = vec![crate::config::DkimKeyConfig {
+            domain: "example.com".to_string(),
+            key_path: None,
+            selector: None,
+        }];
+        let signer =
+            crate::dkim::DkimSigner::build(&dkim_cfg).unwrap().expect("signer built");
+        let key = signer.lookup("example.com").unwrap();
+
+        let domain = "example.com".to_string();
+        let dkim_txt = |rows: Vec<Record>| {
+            rows.into_iter()
+                .filter(|r| {
+                    r.record_type == crate::db::RecordType::TXT
+                        && crate::db::record_owner_name(r) == key.record_name()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        AppState::publish_dkim_keys(&mut db, &signer, true).await.unwrap();
+        let txt = dkim_txt(
+            toasty::query!(Record filter .domain_id == #domain)
+                .exec(&mut db)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(txt.len(), 1, "exactly one DKIM TXT seeded");
+        assert_eq!(txt[0].value, key.txt_record(), "the published value is the key's TXT");
+
+        // Idempotent: a restart publishes the same record without duplicating.
+        AppState::publish_dkim_keys(&mut db, &signer, true).await.unwrap();
+        let domain_again = "example.com".to_string();
+        let txt2 = dkim_txt(
+            toasty::query!(Record filter .domain_id == #domain_again)
+                .exec(&mut db)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(txt2.len(), 1, "restart must not duplicate the TXT");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

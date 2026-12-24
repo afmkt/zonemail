@@ -117,6 +117,20 @@ http = "1"
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }
 base64 = "0.22"
 
+# DKIM (RFC 6376) outbound signing: pure-Rust RSA PKCS#1 v1.5 + SHA-256.
+# `rsa` 0.9 is already in the graph as a transitive dep (unified, so no new
+# compilation), and it re-exports `signature`, `sha2`, `pkcs8` and
+# `rand_core` — the only genuinely new direct dep is `rand` for `OsRng` at
+# key generation. The aws-lc-rs backend above is a separate crypto stack;
+# nothing here unifies features with it.
+rsa = "0.9"
+rand = "0.8"
+# Same 0.10.x the rsa crate already resolves to (unified, no second copy).
+# The `oid` feature is what implements `AssociatedOid` for `Sha256` — the
+# bound `rsa::pkcs1v15::SigningKey::new` requires to build the DigestInfo
+# prefix for PKCS#1 v1.5 signatures.
+sha2 = { version = "0.10", features = ["oid"] }
+
 # Async HTTP client used only when key material is sourced *dynamically* from an
 # auth server (e.g. Janux) — `auth.keys.kind = "jwks_remote"`/`"issuer"` — to
 # fetch a rotating JWKS / OIDC discovery. rustls to match the service's TLS

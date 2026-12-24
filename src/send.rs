@@ -106,6 +106,10 @@ pub struct OutboundWorkerConfig {
       /// the worst-case duration of a single delivery attempt (MX lookups plus
       /// the SMTP handoff); default 5 minutes.
       pub reclaim_lease: std::time::Duration,
+    /// DKIM signer applied to every message before handoff (wired from
+    /// `config.dkim` in `main`). `None` ⇒ mail flows unsigned — the historical
+    /// behaviour.
+    pub dkim: Option<std::sync::Arc<crate::dkim::DkimSigner>>,
 }
 
 impl OutboundWorkerConfig {
@@ -118,6 +122,15 @@ impl OutboundWorkerConfig {
             }
            /// The outgoing SMTP port the worker dials on a recipient MX host.
         pub fn submission_port(&self) -> u16 { self.submission_port }
+
+        /// Attach the DKIM signer to the worker (signs every delivery).
+        pub fn with_dkim(
+            mut self,
+            dkim: Option<std::sync::Arc<crate::dkim::DkimSigner>>,
+        ) -> Self {
+            self.dkim = dkim;
+            self
+        }
           }
 
 impl Default for OutboundWorkerConfig {
@@ -130,6 +143,7 @@ impl Default for OutboundWorkerConfig {
                 transport: OutboundTransport::default(),
             submission_port: SUBMISSION_PORT,
             reclaim_lease: std::time::Duration::from_secs(300),
+            dkim: None,
         }
     }
 }
@@ -599,6 +613,17 @@ pub async fn deliver_hosts(
         return fail_or_requeue(db, &mut outbound, config, now, "no MX records for domain").await;
       }
 
+        // DKIM (RFC 6376): sign once per delivery attempt — the signature does
+        // not depend on the target host, and the stored `Message.raw` stays
+        // unsigned so retries re-sign with the current key (rotation-safe).
+        // Without a usable key for the From domain the message goes unsigned
+        // (counted + WARN-once inside the signer).
+        let payload: Vec<u8> = config
+            .dkim
+            .as_ref()
+            .and_then(|s| s.sign(&message.raw))
+            .unwrap_or_else(|| message.raw.clone());
+
         // Try each target in priority order, recording one DeliveryStatus per
         // attempt. With a relay the target list is the single relay host.
     let mut last_error: Option<String> = None;
@@ -621,7 +646,7 @@ pub async fn deliver_hosts(
       }
         let transport = builder.build();
 
-        match transport.send_raw(&envelope, &message.raw).await {
+        match transport.send_raw(&envelope, &payload).await {
             Ok(response) => {
                 record_delivery(
                     db,
@@ -1213,6 +1238,134 @@ mod tests {
                    .unwrap();
           assert_eq!(statuses.len(), 1, "one DeliveryStatus row per attempt");
           assert_eq!(statuses[0].code, Some(250), "recorded a 250 success code");
+        }
+
+        /// A capturing SMTP sink: like `smtp_sink_port`, but the DATA payload is
+        /// accumulated into the returned buffer so a test can inspect exactly what
+        /// was delivered (used by the DKIM signature assertions).
+        async fn smtp_capture_sink() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let captured: std::sync::Arc<std::sync::Mutex<Vec<u8>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let cap = captured.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (sock, _) = match listener.accept().await {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                    let cap = cap.clone();
+                    tokio::spawn(async move {
+                        let (rd, mut wr) = split(sock);
+                        let mut reader = BufReader::new(rd);
+                        let mut buf: Vec<u8> = Vec::new();
+                        write_resp(&mut wr, b"220 sink ESMTP\r\n").await;
+                        loop {
+                            // `read_until` *appends*: clear first so `cmd` (and
+                            // the captured DATA lines below) hold one line only.
+                            buf.clear();
+                            let n = reader.read_until(b'\n', &mut buf).await;
+                            match n {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                            let cmd =
+                                String::from_utf8_lossy(&buf).trim_end().to_ascii_uppercase();
+                            if cmd.starts_with("EHLO") || cmd.starts_with("HELO") {
+                                write_resp(&mut wr, b"250 sink\r\n").await;
+                            } else if cmd.starts_with("MAIL") || cmd.starts_with("RCPT") {
+                                write_resp(&mut wr, b"250 OK\r\n").await;
+                            } else if cmd == "DATA" {
+                                write_resp(&mut wr, b"354 Go ahead\r\n").await;
+                                loop {
+                                    buf.clear();
+                                    let n = reader.read_until(b'\n', &mut buf).await;
+                                    if n.unwrap_or(0) == 0 {
+                                        break;
+                                    }
+                                    if String::from_utf8_lossy(&buf).trim_end() == "." {
+                                        break;
+                                    }
+                                    cap.lock().unwrap().extend_from_slice(&buf);
+                                }
+                                write_resp(&mut wr, b"250 2.0.0 OK queued\r\n").await;
+                            } else if cmd.starts_with("QUIT") {
+                                write_resp(&mut wr, b"221 bye\r\n").await;
+                                break;
+                            } else {
+                                write_resp(&mut wr, b"250 OK\r\n").await;
+                            }
+                        }
+                    });
+                }
+            });
+            (port, captured)
+        }
+
+        #[tokio::test]
+        async fn deliver_hosts_dkim_signs_the_delivery() {
+            // End-to-end: a job from example.com is delivered through a
+            // DKIM-configured worker to a capturing sink. The delivered bytes
+            // carry the DKIM-Signature header (d= from domain, s= configured
+            // selector), the stored Message.raw stays unsigned, and the signer
+            // counts exactly one signature.
+            let dir = std::env::temp_dir().join(format!(
+                "zonemail-dkim-send-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut dkim_cfg = crate::config::DkimConfig::default();
+            dkim_cfg.key_dir = dir.to_string_lossy().into_owned();
+            dkim_cfg.keys = vec![crate::config::DkimKeyConfig {
+                domain: "example.com".to_string(),
+                key_path: None,
+                selector: Some("sel1".to_string()),
+            }];
+            let signer = crate::dkim::DkimSigner::build(&dkim_cfg)
+                .unwrap()
+                .expect("signer built");
+
+            let (mut db, mid, oid) =
+                fresh_message_and_job("alice@example.com", "bob@other.example").await;
+            let outbound = load_outbound(&mut db, oid).await;
+            let stored =
+                Message::get_by_id(&mut db, &mid).await.expect("stored message present");
+            let envelope =
+                build_envelope(&stored.mail_from, &outbound.rcpt_to).expect("build envelope");
+
+            let (port, captured) = smtp_capture_sink().await;
+            let cfg = OutboundWorkerConfig::default()
+                .with_submission_port(port)
+                .with_dkim(Some(signer.clone()));
+            deliver_hosts(
+                &mut db,
+                outbound,
+                &stored,
+                &envelope,
+                &cfg,
+                jiff::Timestamp::now(),
+                &["127.0.0.1".to_string()],
+            )
+            .await
+            .expect("deliver to sink");
+
+            let delivered = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+            assert!(
+                delivered.starts_with("DKIM-Signature: "),
+                "delivered message must carry the signature header first"
+            );
+            assert!(delivered.contains("d=example.com"), "d= is the From domain");
+            assert!(delivered.contains("s=sel1"), "s= is the configured selector");
+            assert!(delivered.contains("a=rsa-sha256"), "rsa-sha256 algorithm");
+            // The stored copy stays unsigned (signing is a delivery-time artifact).
+            let stored_raw = String::from_utf8_lossy(&stored.raw);
+            assert!(!stored_raw.contains("DKIM-Signature"), "stored raw stays unsigned");
+            assert!(signer.render_metrics().contains("zonemail_dkim_signed_total 1"));
+
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
          #[tokio::test]

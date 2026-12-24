@@ -132,6 +132,20 @@ SMTP also live in-process as controllable listeners.
      per-recipient MX lookup, and `insecure` accepts a dev/localhost
      self-signed peer. Omitting `[outbound]` is exactly today's clear-text,
      unauthenticated MX-to-MX handoff — zero cost.
+* **DKIM signing** (`[dkim]`; `crate::dkim`): `deliver_hosts` signs each
+     message once per delivery attempt — a `DKIM-Signature` header
+     (`rsa-sha256`, relaxed/relaxed canonicalization, `h=from:to:subject:date`)
+     is prepended to the stored `raw` bytes before the SMTP handoff. The
+     signing domain is the From header's domain (DMARC alignment); the stored
+     `Message.raw` stays unsigned, so retries re-sign with the current key.
+     Keys are per-domain PKCS#8 PEM files — loaded when present, generated
+     (RSA-2048, mode 0600) when absent. The public half is published as the
+     `<selector>._domainkey` TXT: seeded into zones zonemail serves
+     (`publish = true`), logged verbatim for third-party DNS, and served by
+     `GET /dkim/{domain}/public-key`. Failure posture is deliverability-first:
+     an unusable key WARNs once per domain and the mail goes unsigned
+     (`zonemail_dkim_unsigned_total` on `/metrics`); `strict = true` fails
+     boot instead.
 
 ---
 

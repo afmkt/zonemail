@@ -84,6 +84,13 @@ Mailpit (no MX lookups — see `[outbound]` in `zonemail.toml`). After a worker
 tick (a few seconds), open <http://localhost:8025> — the message is in the
 inbox. Every delivery attempt is also audited in zonemail's queue.
 
+The message is **DKIM-signed** on the way out (`[dkim]` in `zonemail.toml`):
+open it in Mailpit and you will see a `DKIM-Signature` header (`d=example.com`,
+`rsa-sha256`). The public key receivers verify against is published
+automatically — check it with
+`curl -s http://localhost:8081/dkim/example.com/public-key` or
+`dig @localhost -p 5354 TXT zonemail._domainkey.example.com`.
+
 ## 4. Optional: the full Lane B (janux's own mail through zonemail)
 
 Steps 2–3 exercised the exact credential path janux uses; to make janux itself
@@ -112,6 +119,7 @@ A2) pattern.
 | `[[auth.conditions]]` for `iss`/`aud`/`typ` | `zonemail.toml` + `config/janux.toml` | conditions compare literal payload claims **byte-for-byte**: `iss` = janux's derived issuer origin (the seeded key issuers there must agree); `aud` = tenant domain, never `"zonemail-api"` (integration doc §5.2); `typ = "api_key+jwt"` keeps browser sessions out of the API (janux stamps `typ` in the payload on API keys only) |
 | `roles_claim` left at its default | `zonemail.toml` | janux emits a top-level `roles` string array (serde flatten of `JwtData`) — zonemail's default role path, so nothing to declare |
 | Role name-matching | both `.toml` files | janux roles carry zonemail's built-in names (`mail-write`, `mailbox-read`, …); unknown roles are denied |
+| DKIM signing | `zonemail.toml` | every outbound message is signed at delivery (`rsa-sha256`, `d=` = From domain); the key is generated into the `zonemail_data` volume on first boot and the public TXT is seeded into the demo zone — `GET /dkim/{domain}/public-key` serves it |
 | `kind = "issuer"` + RS256 + `fail_closed` | `zonemail.toml` | OIDC discovery → cached JWKS with background refresh; RS256 pinned; unreachable key source ⇒ 401, never open |
 | Outbound relay → mailpit | `zonemail.toml` | demo mail never touches real MX hosts |
 
