@@ -110,18 +110,21 @@ mailboxes = []
 # auth = {
 #    enabled = true,
 #
-#     # Expected token claims. Leave unset to skip the check.
+#     # DEPRECATED: `issuer`/`audience` — still accepted, compiled into an
+#     # `iss`/`aud` condition at boot (with a WARN). Migrate to
+#     # `[[auth.conditions]]` (examples below the inline table).
 #    issuer = "https://janux.example.com",
 #    audience = "zonemail-api",
 #
 #     # Tolerance (seconds) for `exp`/`nbf` clock drift.
 #    clock_skew_secs = 30,
 #
-#     # Claim names (configurable). `role_claims` names one or more fields; each
-#     # may be a bare string or an array of strings, all unioned into the set.
-#     # Values are matched case-insensitively against the built-in catalog.
-#    subject_claim = "sub",
-#    role_claims = [ "role", "roles" ],  # the default: both conventions resolve
+#     # Where the role list lives in the token: a literal claim path (dotted
+#     # paths walk nesting), value a string or an array; names are matched
+#     # case-insensitively against the built-in catalog, unknown ones denied.
+#     #   janux / Azure AD: "roles"  (the default — zero config)
+#     #   Keycloak:         "realm_access.roles"
+#    roles_claim = "roles",
 #
 #     # Resources that stay open even when auth is enabled. `health` and `doc` are
 #     # public by default; add/remove here.
@@ -163,10 +166,30 @@ mailboxes = []
 #    algorithms = [ "RS256" ],
 #   }
 #
+#   # Claim conditions (AND semantics: a token must satisfy ALL of them, or it
+#   # 401s). A table array — so it lives OUTSIDE the inline `auth = { ... }`
+#   # form above. `claim` is the literal JWT field name as jwt.io shows it
+#   # (dotted paths walk nesting); each condition sets exactly one operator:
+#   #
+#   # [[auth.conditions]]
+#   # claim = "iss"                              # scalar: exact match
+#   # equals = "https://janux.example.com"
+#   #
+#   # [[auth.conditions]]
+#   # claim = "aud"                              # list of alternatives; an
+#   # equals = [ "zonemail-api", "mail.local" ] # array-valued claim matches
+#   #                                            # by element membership
+#   #
+#   # [[auth.conditions]]
+#   # claim = "typ"                              # presence (non-null) only —
+#   # exists = true                              # e.g. API keys carry `typ`,
+#   #                                            # sessions do not
+#
 #   # Roles are BUILT-IN (the catalog at the top of this section) —
 #   # `[auth.roles.*]` is gone. A leftover roles table in an old config is
 #   # ignored on deserialize; tokens must carry built-in role names
-#   # (`domain-read` … `service-write`) in their `roles` claim.
+#   # (`domain-read` … `service-write`) at the `roles_claim` path (default:
+#   # the top-level `roles` claim).
 
 # ===========================================================================
 # HTTP API rate limiting.

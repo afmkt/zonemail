@@ -196,14 +196,51 @@ impl Config {
 // API authentication & authorization
 //
 // When `auth.enabled` is `true` (the default), every request to the HTTP API
-// must carry a JWT whose signature verifies against the configured key
-// material AND whose role claim is allowed by the BUILT-IN resource-scoped
-// role catalog (`crate::auth::policy::BUILTIN_ROLES`). Boot fails closed
-// when enabled without key material. Roles are not configurable: the
-// upstream auth server mints tokens whose `roles` claim names built-in
-// roles like `mailbox-read` / `mail-write`.
-// Set `enabled = false` explicitly to run an open API (local/dev only).
+// must carry a JWT that (a) verifies against the configured key material,
+// (b) satisfies every `[[auth.conditions]]` claim constraint, and (c) carries
+// roles — read from the `roles_claim` path — the BUILT-IN resource-scoped
+// catalog (`crate::auth::policy::BUILTIN_ROLES`) allows for the route. Boot
+// fails closed when enabled without key material. `auth.enabled = false`
+// makes the API fully open — local/dev only.
 // ===========================================================================
+
+/// One claim condition on a decoded JWT: `claim` (a literal JSON path, dotted
+/// for nesting) must satisfy exactly one operator.
+///
+/// Conditions are validation constraints — ALL must hold (AND) for the token
+/// to be accepted, or it is rejected 401. They are not authorization:
+/// permissions come from the token's roles and the built-in catalog.
+///
+/// ```toml
+/// [[auth.conditions]]
+/// claim = "iss"
+/// equals = "http://auth.local:8080"      # scalar: exact match
+///
+/// [[auth.conditions]]
+/// claim = "aud"
+/// equals = ["auth.local", "mail.local"] # list: the claim (or ANY element
+///                                       # of an array claim) must equal one
+///
+/// [[auth.conditions]]
+/// claim = "typ"
+/// exists = true                         # presence (non-null) only
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthCondition {
+    /// Literal claim path as it appears in the JWT; dotted for nested claims
+    /// (e.g. `realm_access.roles`).
+    pub claim: String,
+    /// Accepted value(s): one string, or a list of alternatives. Passes when
+    /// the claim's string form — or the string form of ANY element, when the
+    /// claim is an array — equals one of these. Numbers/bools compare in
+    /// canonical string form (`300`, `true`).
+    #[serde(default, deserialize_with = "deserialize_str_or_list")]
+    pub equals: Vec<String>,
+    /// The claim must be present and non-null.
+    #[serde(default)]
+    pub exists: bool,
+}
 
 /// Top-level authentication/authorization configuration. Every field is
 /// `#[serde(default)]`; a config with no `[auth]` table is therefore
@@ -219,22 +256,25 @@ pub struct AuthConfig {
       /// API is fully open. Only set `false` for local/dev use.
     pub enabled: bool,
 
-      /// Expected `iss` claim. When set, tokens whose issuer differs are rejected.
+      /// DEPRECATED: expected `iss` claim. Compiled at build time into an
+      /// `iss` condition (with a boot WARN) — migrate to `[[auth.conditions]]`.
     pub issuer: Option<String>,
-       /// Expected `aud` claim(s). When non-empty a token not in this set is rejected.
-      #[serde(default, deserialize_with = "deserialize_audience")]
+      /// DEPRECATED: expected `aud` value(s). Compiled at build time into an
+      /// `aud` condition (with a boot WARN) — migrate to `[[auth.conditions]]`.
+      #[serde(default, deserialize_with = "deserialize_str_or_list")]
     pub audience: Vec<String>,
       /// Clock skew (seconds) tolerated for `exp`/`nbf`. Default 30.
     pub clock_skew_secs: u64,
-      /// Claim name carrying the caller's principal identity (informational; not
-      /// used for authorization). Default `"sub"`.
-    pub subject_claim: String,
-      /// Claim name(s) from which the caller's role(s) are read. Each may name a
-      /// bare string or an array of strings; all are unioned into the role set.
-      /// Default `["role", "roles"]` — both conventions resolve out of the box
-      /// (janux emits a top-level `roles` array). Role values are matched
-      /// case-insensitively against the built-in catalog.
-    pub role_claims: Vec<String>,
+      /// Where the role list lives in the token: a literal claim path (dotted
+      /// paths allowed), value a string or an array. Matched case-insensitively
+      /// against the built-in catalog; unknown names are denied. Default
+      /// `"roles"` (janux, Azure AD, …). Keycloak: `"realm_access.roles"`.
+    #[serde(default = "default_roles_claim")]
+    pub roles_claim: String,
+      /// Claim conditions every token must satisfy (AND semantics). Empty =
+      /// no claim constraints beyond signature/expiry/algorithm.
+    #[serde(default)]
+    pub conditions: Vec<AuthCondition>,
       /// Resource names that stay open regardless of `enabled`, matched against the
       /// governed resource of a route. `"health"` and `"doc"` are public by default.
     pub public: Vec<String>,
@@ -242,8 +282,12 @@ pub struct AuthConfig {
     pub keys: KeyConfig,
 }
 
-/// Serde helper: accept both `audience = "foo"` (bare string) and
-/// `audience = ["foo", "bar"]` in TOML/JSON, normalising to `Vec<String>`.
+fn default_roles_claim() -> String {
+    "roles".to_string()
+}
+
+/// Serde helper: accept both `foo = "bar"` (bare string) and
+/// `foo = ["bar", "baz"]` (array), normalising to `Vec<String>`.
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum OneOrManyStrings {
@@ -251,7 +295,7 @@ enum OneOrManyStrings {
     Many(Vec<String>),
 }
 
-fn deserialize_audience<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+fn deserialize_str_or_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
       where
         D: serde::Deserializer<'de>,
    {
@@ -268,8 +312,8 @@ impl Default for AuthConfig {
             issuer: None,
             audience: Vec::new(),
             clock_skew_secs: 30,
-            subject_claim: "sub".to_string(),
-            role_claims: vec!["role".to_string(), "roles".to_string()],
+            roles_claim: default_roles_claim(),
+            conditions: Vec::new(),
             public: AuthConfig::default_public(),
             keys: KeyConfig::default(),
         }
@@ -1062,11 +1106,12 @@ mod tests {
     fn auth_section_defaults_to_enabled() {
            // A config with no `[auth]` table is enabled by default (fail-closed:
            // boot then requires key material). Roles need no configuration —
-           // the built-in catalog is the policy — and the default role_claims
-           // read both common conventions.
+           // the built-in catalog is the policy — and `roles_claim` defaults to
+           // the de-facto standard top-level `roles` path.
         let cfg: Config = serde_json::from_str("{}").expect("defaults");
         assert!(cfg.auth.enabled, "auth must be enabled by default");
-        assert_eq!(cfg.auth.role_claims, vec!["role".to_string(), "roles".to_string()]);
+        assert_eq!(cfg.auth.roles_claim, "roles");
+        assert!(cfg.auth.conditions.is_empty());
           }
 
         #[test]
@@ -1127,18 +1172,23 @@ mod tests {
           }
 
         #[test]
-    fn auth_issuer_source_deserializes_and_legacy_roles_are_ignored() {
-           // A full `[auth]` table deserializes into the verifier shape, including
-             // the key-source `kind`. A leftover `roles` table from the old
-             // config-defined model is ignored (serde drops unknown fields)
-             // instead of failing the boot.
+    fn auth_conditions_and_deprecated_fields_parse() {
+           // The conditions shape parses (`equals` as string or list, `exists`),
+           // the deprecated `issuer`/`audience` fields still deserialize (they
+           // compile into conditions at build), and leftovers from removed
+           // models (`role_claims`, a `roles` table) are ignored, not fatal.
         let json = r#"{
              "auth": {
                "enabled": true,
                "issuer": "https://janux.example.com",
                "audience": ["zonemail-api"],
                "role_claims": ["role", "roles"],
-               "public": ["health", "doc"],
+               "roles_claim": "realm_access.roles",
+               "conditions": [
+                 { "claim": "iss", "equals": "https://janux.example.com" },
+                 { "claim": "aud", "equals": ["zonemail-api", "other"] },
+                 { "claim": "typ", "exists": true }
+               ],
                "keys": {
                  "kind": "issuer",
                  "issuer": "https://janux.example.com",
@@ -1146,20 +1196,34 @@ mod tests {
                  "fail_closed": true
                },
                "roles": {
-                 "admin":  { "grants": ["*"] },
-                 "viewer": { "grants": ["domains:read", "records:read"] }
+                 "admin":  { "grants": ["*"] }
                }
              }
            }"#;
         let cfg: Config = serde_json::from_str(json).expect("auth config");
         let a = &cfg.auth;
-        assert!(a.enabled);
+        assert_eq!(a.roles_claim, "realm_access.roles");
+        assert_eq!(a.conditions.len(), 3);
+        assert_eq!(a.conditions[0].equals, vec!["https://janux.example.com".to_string()]);
+        assert_eq!(a.conditions[1].equals, vec!["zonemail-api".to_string(), "other".to_string()]);
+        assert!(a.conditions[2].exists && a.conditions[2].equals.is_empty());
+        // Deprecated fields still parse for the build-time migration.
+        assert_eq!(a.issuer.as_deref(), Some("https://janux.example.com"));
+        assert_eq!(a.audience, vec!["zonemail-api".to_string()]);
         assert_eq!(a.keys.kind, crate::config::KeysKind::Issuer);
-        assert_eq!(a.keys.issuer.as_deref(), Some("https://janux.example.com"));
         assert_eq!(a.keys.algorithms, vec!["RS256".to_string()]);
         assert!(a.keys.fail_closed);
-        assert_eq!(a.role_claims, vec!["role".to_string(), "roles".to_string()]);
           }
+
+        #[test]
+    fn auth_condition_typo_fails_parse() {
+        // `deny_unknown_fields`: a typo'd operator (`equal`) must fail loudly
+        // at parse time — never silently become a no-op condition.
+        let err = serde_json::from_str::<Config>(
+            r#"{ "auth": { "conditions": [ { "claim": "iss", "equal": "x" } ] } }"#,
+        );
+        assert!(err.is_err());
+    }
 
      #[test]
     fn smtp_tls_defaults_to_plain() {

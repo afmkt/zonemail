@@ -196,11 +196,15 @@ The API router is wrapped by an enabled-by-default `AuthGuard` (`src/auth`):
     makes the guard a pure pass-through — local/dev only.
 * When enabled, every governed route requires a valid bearer token; `health` and
     the `/doc` routes stay public. The instance is a **verifier**, not an authz
-    server: the upstream auth server mints the JWTs, and authorization runs
-    against a **built-in, resource-scoped role catalog** (`BUILTIN_ROLES` in
-    `src/auth/policy.rs`) — roles like `mailbox-read` / `mail-write`, read from
-    the token's role claims (multiple roles union). No roles are declared in
-    configuration.
+    server: the upstream auth server mints the JWTs, each token must satisfy
+    every configured `[[auth.conditions]]` claim constraint (`iss`/`aud`/
+    `typ`/custom claims, matched by literal field name, AND semantics; the
+    deprecated `issuer`/`audience` fields compile into conditions with a boot
+    WARN), and authorization runs against a **built-in, resource-scoped role
+    catalog** (`BUILTIN_ROLES` in `src/auth/policy.rs`) — roles like
+    `mailbox-read` / `mail-write`, read from the token's `roles_claim` path
+    (default: top-level `roles`; multiple roles union). No roles are declared
+    in configuration.
 * Token sources cover symmetric `secret`, inline `jwks`, fetched `jwks_remote`,
     and `issuer`/OIDC discovery. Decisions come from `AuthService` and are
     recorded as `Decision` allow/deny results; unknown role names are denied

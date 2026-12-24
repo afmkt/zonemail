@@ -88,7 +88,8 @@ api_token = "PASTE_THE_zonemail-mailer_TOKEN_HERE"
 # encrypted, never re-exposed. `on_conflict` does not apply here.
 #
 # `issuer` is the client-visible origin, compared byte-for-byte at
-# verification: it MUST equal zonemail's [auth] issuer - http://auth.local:8080
+# verification: it MUST equal zonemail's `iss` condition
+# ([[auth.conditions]] claim = "iss") - http://auth.local:8080
 # (the compose alias + published port above).
 # ---------------------------------------------------------------------------
 
@@ -111,4 +112,4 @@ issuer = "http://auth.local:8080"
 label = "zonemail-mailer"
 domain = "auth.local"
 lifetime_seconds = 7776000 # 90 days
-roles = ["zonemail-mailer"]
+roles = ["mail-write"]

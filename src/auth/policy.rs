@@ -19,8 +19,8 @@
 //! | `service-read`  | `services:read`                      |
 //! | `service-write` | `services:write`                     |
 //!
-//! A JWT may carry **multiple roles** (in one claim array, or across several
-//! `role_claims` fields); access is the union of every recognized role's
+//! A JWT may carry **multiple roles** (in one claim array at the configured
+//! `roles_claim` path); access is the union of every recognized role's
 //! grants. CRUD on a resource is just the pair: `["mailbox-read",
 //! "mailbox-write"]`. A send-only mailer is `["mail-write"]`; a read-only
 //! auditor takes the `-read` roles it needs. Unknown role names grant nothing —

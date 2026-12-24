@@ -35,6 +35,7 @@ database_url = "/app/data/zonemail.db"
 # Seeding follows the default `on_conflict = "warning"`: existing rows win and
 # config drift is logged at boot; set `on_conflict = "update"` to make this
 # file authoritative for declared fields (a mailbox's forward_to, a record's ttl).
+on_conflict = "update"
 domains = ["example.com"]
 mailboxes = ["noreply@example.com"]
 records = [
@@ -57,27 +58,40 @@ port = 1025
 # API auth: janux-minted JWTs, verified OFFLINE against janux's JWKS. There is
 # no per-request dependency on janux - a janux outage does not take the API
 # down until the cached key set goes stale (fail_closed below). Enabled by
-# default and fail-closed at boot: no key material or no roles => zonemail
-# refuses to start rather than serving an open API.
+# default and fail-closed at boot: no key material => zonemail refuses to
+# start rather than serving an open API.
 # ---------------------------------------------------------------------------
 [auth]
 enabled = true
-# Byte-for-byte equal to the issuer janux derives for the tenant origin
-# (scheme://host:port as clients reach it). Change the compose alias/port and
-# this must change with it - and so must the seeded api-key issuers in
-# config/janux.toml.
-issuer = "http://auth.local:8080"
-# janux emits roles as a TOP-LEVEL string array (its Claim struct is a serde
-# flatten); role_claims reads it as-is. A bare string, an array, or a dotted
-# path all work.
-role_claims = ["roles"]
-# PINNED, not omitted: janux stamps aud = the tenant domain ("auth.local")
-# on every session/API-key token, and jsonwebtoken 11 validates `aud` by
-# default (validate_aud: true) — on the published image an omitted audience
-# 401s every token that carries one. Never use zonemail's example value
-# "zonemail-api" here: janux never emits it (JANUX_INTEGRATION.md §5.2).
-audience = ["auth.local"]
-# health/doc/metrics stay public by default.
+# Roles are read from the top-level `roles` claim - janux emits it as a string
+# array (its Claim struct serde-flattens JwtData), which is also zonemail's
+# default `roles_claim`, so there is nothing to declare. health/doc/metrics
+# stay public by default.
+
+# Claim conditions (AND semantics: a token must satisfy ALL of them). Paths
+# are the literal JWT field names, exactly as jwt.io shows them.
+#
+# `iss` is compared byte-for-byte with the issuer janux derives for the tenant
+# origin (scheme://host:port as clients reach it). Change the compose
+# alias/port and this must change with it - and so must the seeded api-key
+# issuers in config/janux.toml.
+[[auth.conditions]]
+claim = "iss"
+equals = "http://auth.local:8080"
+
+# janux stamps `aud` = the tenant domain (a single string) on every token.
+# Never use zonemail's example value "zonemail-api": janux never emits it
+# (JANUX_INTEGRATION.md §5.2).
+[[auth.conditions]]
+claim = "aud"
+equals = "auth.local"
+
+# API keys only: janux stamps payload `typ = "api_key+jwt"` on API-key tokens
+# and omits it on browser sessions, so an interactive session token cannot
+# pass the API boundary.
+[[auth.conditions]]
+claim = "typ"
+equals = "api_key+jwt"
 
 [auth.keys]
 # OIDC discovery: fetch http://auth.local:8080/.well-known/openid-configuration

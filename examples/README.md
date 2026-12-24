@@ -109,9 +109,8 @@ A2) pattern.
 | Piece | Where | Why |
 |---|---|---|
 | `auth.local` network alias = tenant domain | `compose.yml` / `config/janux.toml` | janux resolves tenants by request `Host` and derives the issuer from it — so the alias **is** the issuer origin, `http://auth.local:8080` |
-| `issuer = "http://auth.local:8080"` in both configs | both `.toml` files | `iss` is compared **byte-for-byte**; seeded key issuers, janux's derived issuer, and zonemail's `[auth] issuer` must all agree |
-| `audience` omitted | `zonemail.toml` | janux sets `aud` = tenant domain, never `"zonemail-api"` — the example config's value would reject every janux token (integration doc §5.2) |
-| `role_claims = ["roles"]` | `zonemail.toml` | janux emits a top-level `roles` string array (serde flatten) |
+| `[[auth.conditions]]` for `iss`/`aud`/`typ` | `zonemail.toml` + `config/janux.toml` | conditions compare literal payload claims **byte-for-byte**: `iss` = janux's derived issuer origin (the seeded key issuers there must agree); `aud` = tenant domain, never `"zonemail-api"` (integration doc §5.2); `typ = "api_key+jwt"` keeps browser sessions out of the API (janux stamps `typ` in the payload on API keys only) |
+| `roles_claim` left at its default | `zonemail.toml` | janux emits a top-level `roles` string array (serde flatten of `JwtData`) — zonemail's default role path, so nothing to declare |
 | Role name-matching | both `.toml` files | janux roles carry zonemail's built-in names (`mail-write`, `mailbox-read`, …); unknown roles are denied |
 | `kind = "issuer"` + RS256 + `fail_closed` | `zonemail.toml` | OIDC discovery → cached JWKS with background refresh; RS256 pinned; unreachable key source ⇒ 401, never open |
 | Outbound relay → mailpit | `zonemail.toml` | demo mail never touches real MX hosts |

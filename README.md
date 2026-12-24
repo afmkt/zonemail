@@ -167,11 +167,13 @@ Set expectations so you can decide whether it covers your use case:
   (no `NSEC3`, no KSK/ZSK split or rollover yet).
 - **API authentication is enabled by default** (JWT bearer, default-deny;
   `health`/`doc` stay public). Boot fails closed without key material; set
-  `auth.enabled = false` explicitly only for local/dev use. Authorization
-  uses a **built-in resource-scoped role catalog** (`domain-read` …
-  `service-write`): the token's `roles` claim is resolved against it
-  (multiple roles union), so there is nothing to declare in config — the
-  upstream auth server mints tokens naming those roles.
+  `auth.enabled = false` explicitly only for local/dev use. Claim
+  constraints (`iss`/`aud`/`typ`/custom, AND semantics) are declared as
+  `[[auth.conditions]]`, matched against literal JWT field names; the role
+  list is read from `roles_claim` (default `roles`) and resolved against a
+  **built-in resource-scoped role catalog** (`domain-read` …
+  `service-write`, multiple roles union) — so authorization itself needs no
+  config: the upstream auth server mints tokens naming those roles.
   The API also has a **built-in per-client rate limiter** (`[rate_limit]`,
   on by default — tunable `per_sec`/`burst`, `429` + `Retry-After` on excess,
   counter at `/metrics`), but there is still **no CSRF middleware** — protect
