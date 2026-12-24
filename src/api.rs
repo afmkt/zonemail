@@ -40,6 +40,10 @@ use crate::db::{
     normalize_dns_name, record_owner_name, Domain, Inbound, Mailbox, MailboxError, Message,
     Outbound, Record, RecordType, Zone,
 };
+use crate::mail_records::{
+    apply_internal, compute_bundle, BundleOptions, MailRecordsRequest, RecordOutcome,
+    INTERNAL_PROVIDER,
+};
 use crate::send::{enqueue_forward, enqueue_outbound};
 use crate::services::{BootMode, Service, ServiceManager, ServiceReport, ServiceResult};
 use lettre::message::{header::ContentType, Mailbox as LettreMailbox, Message as LettreMessage};
@@ -1990,6 +1994,192 @@ async fn metrics(depot: &mut Depot, res: &mut Response) {
     res.render(salvo::writing::Text::Plain(body));
 }
 
+/// `POST /domains/{domain_id}/mail-records` — the standard mail record set
+/// (MX, mail-host A/AAAA, SPF, DKIM, DMARC) in one call.
+///
+/// `provider` selects the target: omitted ⇒ the bundle is computed and
+/// **returned** for manual provisioning (nothing is written — paste it into
+/// whatever DNS hosts the zone); `"internal"` ⇒ applied to zonemail's own
+/// zone (idempotent; differing records are reported as conflicts and replaced
+/// only with `force`); any other name ⇒ a registered `[[dns_providers]]`
+/// entry (Cloudflare/Contabo via `dns-update`), pushed with the same
+/// conflict-safe policy where the provider can list its records. `dry_run:
+/// true` reports what applying would do without writing.
+#[endpoint(summary = "Provision mail DNS records", responses((status_code = 200, description = "The record set, or the applied outcome"), (status_code = 400, description = "Bad request"), (status_code = 404, description = "Domain not provisioned")))]
+async fn provision_mail_records(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let state = depot.get_typed_mut::<AppState>().expect("AppState not found");
+    let domain_id = normalize_dns_name(&req.param::<String>("domain_id").unwrap_or_default());
+    if domain_id.is_empty() {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(ApiProblem::bad_request("domain id must not be empty")));
+        return;
+    }
+
+    // An empty body is legal: the default bundle in manual mode.
+    let raw: Vec<u8> = req.payload().await.map(|b| b.to_vec()).unwrap_or_default();
+    let body: MailRecordsRequest =
+        if raw.is_empty() || raw.iter().all(|b| b.is_ascii_whitespace()) {
+            MailRecordsRequest::default()
+        } else {
+            match serde_json::from_slice::<MailRecordsRequest>(&raw) {
+                Ok(b) => b,
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    res.render(Json(ApiProblem::validation_error(&format!(
+                        "invalid request body: {e}"
+                    ))));
+                    return;
+                }
+            }
+        };
+
+    // Same gate as record creation: the domain must be provisioned.
+    if Domain::get_by_id(&mut state.db, &domain_id).await.is_err() {
+        res.status_code(StatusCode::NOT_FOUND);
+        res.render(Json(ApiProblem::not_found(&format!(
+            "domain '{domain_id}' is not provisioned"
+        ))));
+        return;
+    }
+
+    // Mail host: `mail.<domain>` by default; must be the apex or a subdomain
+    // (the bundle issues its A/AAAA records inside this zone).
+    let mail_host = body
+        .mail_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(normalize_dns_name)
+        .unwrap_or_else(|| format!("mail.{domain_id}"));
+    if mail_host != domain_id && !mail_host.ends_with(&format!(".{domain_id}")) {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(ApiProblem::bad_request(&format!(
+            "mail_host '{mail_host}' is not within '{domain_id}'"
+        ))));
+        return;
+    }
+    let opts = BundleOptions {
+        domain: domain_id.clone(),
+        mail_host: mail_host.clone(),
+        mail_host_ips: body
+            .mail_host_ips
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        spf: body.spf.clone(),
+        dmarc: body.dmarc.clone(),
+    };
+    let dkim_key = state.dkim.as_ref().and_then(|d| d.lookup(&domain_id));
+
+    let provider = body
+        .provider
+        .as_deref()
+        .map(|p| p.trim().to_ascii_lowercase());
+    match provider.as_deref() {
+        // Manual mode: compute the bundle and return it; write nothing.
+        None => {
+            let (bundle, warnings) = compute_bundle(&opts, dkim_key);
+            let outcomes: Vec<RecordOutcome> = bundle
+                .into_iter()
+                .map(|record| RecordOutcome {
+                    record,
+                    status: "listed",
+                    existing: vec![],
+                    error: None,
+                })
+                .collect();
+            res.status_code(StatusCode::OK);
+            res.render(Json(ApiResponse::ok(serde_json::json!({
+                "domain": domain_id,
+                "provider": serde_json::Value::Null,
+                "dry_run": false,
+                "applied": false,
+                "records": outcomes,
+                "warnings": warnings,
+            }))));
+        }
+        Some(INTERNAL_PROVIDER) => {
+            // Records need their zone to exist for the DNS listener to answer.
+            if let Err(problem) = ensure_zone(&mut state.db, &domain_id).await {
+                let status = StatusCode::from_u16(problem.status)
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                res.status_code(status);
+                res.render(Json(problem));
+                return;
+            }
+            let (bundle, mut warnings) = compute_bundle(&opts, dkim_key);
+            let (outcomes, apply_warnings) = match apply_internal(
+                &mut state.db,
+                &domain_id,
+                &bundle,
+                body.force,
+                body.dry_run,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!("mail-records apply failed for {domain_id}: {e}");
+                    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                    res.render(Json(ApiProblem::server_error(
+                        "failed to provision mail records",
+                    )));
+                    return;
+                }
+            };
+            warnings.extend(apply_warnings);
+            res.status_code(StatusCode::OK);
+            res.render(Json(ApiResponse::ok(serde_json::json!({
+                "domain": domain_id,
+                "provider": INTERNAL_PROVIDER,
+                "dry_run": body.dry_run,
+                "applied": !body.dry_run,
+                "records": outcomes,
+                "warnings": warnings,
+            }))));
+        }
+        Some(name) => {
+            // A registered provider: push the bundle through the dns-update
+            // engine (conflict-safe where the provider can list; additive
+            // fallback where it cannot — see `crate::dns_providers`).
+            let Some(provider) = state.dns_providers.lookup(name) else {
+                let known = state.dns_providers.names();
+                let detail = if known.is_empty() {
+                    "no DNS providers are registered — add a [[dns_providers]] entry to the config"
+                        .to_string()
+                } else {
+                    format!("registered providers: {}", known.join(", "))
+                };
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(ApiProblem::bad_request(&format!(
+                    "unknown DNS provider '{name}' ({detail}); omit `provider` for the manual record set"
+                ))));
+                return;
+            };
+            let (bundle, mut warnings) = compute_bundle(&opts, dkim_key);
+            let (outcomes, apply_warnings) = crate::dns_providers::apply_bundle(
+                &*provider,
+                &domain_id,
+                &bundle,
+                body.force,
+                body.dry_run,
+            )
+            .await;
+            warnings.extend(apply_warnings);
+            res.status_code(StatusCode::OK);
+            res.render(Json(ApiResponse::ok(serde_json::json!({
+                "domain": domain_id,
+                "provider": name,
+                "dry_run": body.dry_run,
+                "applied": !body.dry_run,
+                "records": outcomes,
+                "warnings": warnings,
+            }))));
+        }
+    }
+}
+
 /// `GET /dkim/{domain}/public-key` — the DNS TXT record carrying the public
 /// half of a domain's DKIM key: exactly what receivers fetch to verify the
 /// signatures zonemail puts on that domain's mail, and what an operator needs
@@ -2250,7 +2440,10 @@ pub fn create_router() -> Router {
                     Router::with_path("{domain_id}")
                         .get(get_domain)
                         .patch(patch_domain)
-                        .delete(delete_domain),
+                        .delete(delete_domain)
+                        .push(
+                            Router::with_path("mail-records").post(provision_mail_records),
+                        ),
                 ),
         )
         // Mailbox (email address) CRUD

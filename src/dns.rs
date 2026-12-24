@@ -36,7 +36,7 @@ use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 // ===========================================================================
 // Metrics
@@ -630,6 +630,14 @@ pub async fn build_responses(
     let query = &queries[0];
     let qtype = query.query_type();
     let qname = normalize_dns_name(&query.name().to_string());
+    // Protocol-level trace (surfaced by `protocol_debug`): what was asked.
+    trace!(
+        qname = %qname,
+        qtype = ?qtype,
+        %peer,
+        transport = ?transport,
+        "DNS query"
+    );
 
     if matches!(qtype, HickoryRecordType::AXFR | HickoryRecordType::IXFR) {
         if !matches!(transport, Transport::Tcp | Transport::Dot) {
@@ -804,6 +812,16 @@ pub async fn build_responses(
     }
 
     let truncated_before = response.answers().len();
+    // Protocol-level trace (surfaced by `protocol_debug`): what was answered.
+    trace!(
+        qname = %qname,
+        qtype = ?qtype,
+        rcode = ?rcode,
+        answers = truncated_before,
+        %peer,
+        transport = ?transport,
+        "DNS response"
+    );
     let bytes = serialize_with_edns(&request, response, transport);
     let truncated = truncated_before > 0 && bytes.len() >= 512 && transport == Transport::Udp;
     state.dns_metrics.record(

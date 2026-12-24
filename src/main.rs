@@ -34,12 +34,14 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Initialize Tracing subscriber for logging
-    tracing_subscriber::fmt::init();
-    info!("Starting Zonemail daemon...");
-
-    // 2. Load configuration (defaults + zonemail.toml + Env overrides)
+    // 1. Load configuration FIRST: `protocol_debug` shapes the log filter,
+    //    and the subscriber is installed exactly once, globally.
     let cfg = Config::load()?;
+
+    // 2. Initialize Tracing: RUST_LOG base + the curated `protocol_debug`
+    //    overlay (see `zonemail::telemetry`).
+    zonemail::telemetry::init_tracing(cfg.protocol_debug);
+    info!("Starting Zonemail daemon...");
     info!("Configuration loaded successfully. Database URL: {}", cfg.database_url);
 
     // 3. Build the control plane: database init + seed, and the service manager.

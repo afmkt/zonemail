@@ -35,6 +35,22 @@ RFC-7807-style error document, and list endpoints are paginated (`limit`/`offset
 - **DNS records** — `GET|POST /records`, `GET|PATCH|DELETE /records/{id}`
   (a record's `domain_id` must reference a provisioned domain; records can also
   be pre-seeded via config)
+- **Mail record bundle** — `POST /domains/{id}/mail-records` derives the
+  standard mail set for a domain in one call (MX, mail-host A/AAAA, SPF, the
+  DKIM TXT from `[dkim]`, DMARC). Omit `provider` to get the set **returned**
+  for manual provisioning (nothing written); `provider: "internal"` applies it
+  to zonemail's own DNS; a registered `[[dns_providers]]` name (Cloudflare,
+  Contabo — via `dns-update`) pushes it to that provider's zone. Every target:
+  idempotent and conflict-safe (differing records are reported, not
+  overwritten; `force` replaces them; `dry_run` previews; nothing is ever
+  deleted).
+- **Protocol debug logging** — `protocol_debug = true` overlays curated
+  trace/debug directives on the working `RUST_LOG` filter (`crate::telemetry`):
+  DNS query/response pairs, inbound SMTP sessions + envelopes, outbound
+  delivery, auth condition evaluations, provider RRSet ops, hickory
+  server/resolver. Never message bodies, `Authorization` headers, AUTH
+  challenges, or key material — but envelope metadata does land in logs:
+  debug-only, not a production posture.
 - **Send mail** — `POST /mail` (enqueues one delivery job per recipient)
 - **Message history** — list a mailbox's messages
   (`/mailboxes/{id}/messages`, `/inbox`, `/sent`, filterable by direction),

@@ -8,7 +8,7 @@ use smtpd::{
         };
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{info, trace, warn};
 
 
 // Best-effort first e-mail address from a parsed `From:`/`To:`/etc. header value
@@ -55,7 +55,7 @@ struct ZonedMailHandler {
 #[async_trait]
 impl smtpd::SmtpHandler for ZonedMailHandler {
       // Intercepts `RCPT TO:` to check if the address was provisioned via your API
-    async fn handle_rcpt(&mut self, _session: &Session, to: &str) -> Result<Response, SmtpError> {
+    async fn handle_rcpt(&mut self, session: &Session, to: &str) -> Result<Response, SmtpError> {
         let clean_email = to
               .trim_matches(|c| c == '<' || c == '>' || c == ' ')
               .to_lowercase();
@@ -69,6 +69,14 @@ impl smtpd::SmtpHandler for ZonedMailHandler {
           };
 
         if mailbox_exists {
+            // Envelope-level trace (surfaced by `protocol_debug`): who is
+            // talking, what they sent. Never the message body.
+            trace!(
+                recipient = %clean_email,
+                from = %session.from,
+                remote = %session.remote_name,
+                "SMTP RCPT accepted"
+            );
             self.recipients.push(clean_email);
             Ok(Response::Default) // Tells smtpd to accept the recipient (250 OK)
           } else {
@@ -80,7 +88,7 @@ impl smtpd::SmtpHandler for ZonedMailHandler {
       // Intercepts the final `DATA` payload once transmission is complete
     async fn handle_email(
           &mut self,
-          _session: &Session,
+          session: &Session,
           data: Vec<u8>,
         ) -> Result<Response, SmtpError> {
             // Take ownership of the accepted recipients so we don't keep per-connection state.
@@ -129,6 +137,17 @@ impl smtpd::SmtpHandler for ZonedMailHandler {
                 message_id_header.as_deref().unwrap_or("(none)"),
                 recipients.len(),
               );
+
+            // Envelope-level trace (surfaced by `protocol_debug`): the SMTP
+            // conversation around this message — envelope sender, client
+            // name, sizes. The body itself is never logged.
+            trace!(
+                from = %session.from,
+                remote = %session.remote_name,
+                recipients = recipients.len(),
+                bytes = data.len(),
+                "SMTP message received"
+            );
 
             let mut db = self.state.db.clone();
 

@@ -103,6 +103,17 @@ pub struct Config {
       /// behaviour. The HTTP API can override this at runtime.
     #[serde(default)]
     pub mode: Option<BootMode>,
+    /// Curated protocol-level debug logging (see `crate::telemetry`). When
+    /// true, the tracing filter gains targeted directives: DNS query/response
+    /// traces, inbound SMTP session + envelope events, outbound delivery,
+    /// auth condition evaluations, provider RRSet operations, and hickory
+    /// server/resolver at debug. `RUST_LOG` remains the base and still
+    /// composes. Never logs message bodies, `Authorization` headers, AUTH
+    /// challenges, or key material — but envelope metadata (peers, qnames,
+    /// MAIL FROM/RCPT TO) does: a troubleshooting switch, not a production
+    /// posture. Env: `ZONEMAIL__PROTOCOL_DEBUG`.
+    #[serde(default)]
+    pub protocol_debug: bool,
     #[serde(default)]
     pub auth: AuthConfig,
     /// Per-client HTTP API rate limiting (`[rate_limit]`).
@@ -124,6 +135,11 @@ pub struct Config {
     /// `[[dkim.keys]]` entries.
     #[serde(default)]
     pub dkim: DkimConfig,
+    /// External DNS providers the mail-records endpoint can push to
+    /// ([[DnsProviderEntry]]). Empty by default — only `provider =
+    /// "internal"` (zonemail's own DNS) is available until one is registered.
+    #[serde(default)]
+    pub dns_providers: Vec<DnsProviderEntry>,
     /// DNS server posture: AXFR allowlist, concurrency bound, per-source rate
     /// limiting, optional TSIG. Absent by default — loopback-only AXFR, 256
     /// concurrent handlers, 100 req/s per source. See [`DnsConfig`].
@@ -153,11 +169,13 @@ impl Default for Config {
             mailboxes: Vec::new(),   // Vec<MailboxEntry> is empty by default
             on_conflict: OnConflict::default(),
             mode: None,            // default BootMode (full) applied via resolved_mode()
+            protocol_debug: false,
             auth: AuthConfig::default(),
             rate_limit: RateLimitConfig::default(),
              smtp_tls: SmtpTlsConfig::default(),
              outbound: OutboundTransport::default(),
             dkim: DkimConfig::default(),
+            dns_providers: Vec::new(),
             dns_config: DnsConfig::default(),
             dns_tls: DnsTlsConfig::default(),
             dnssec: DnssecConfig::default(),
@@ -545,6 +563,57 @@ impl Default for DkimConfig {
             keys: Vec::new(),
         }
     }
+}
+
+// ===========================================================================
+// DNS provider registry ([[dns_providers]])
+//
+// External DNS zones that `POST /domains/{id}/mail-records` can push the mail
+// bundle to, alongside zonemail's own DNS (`provider = "internal"`). The
+// engine is `dns-update` (Stalwart Labs): idempotent RRSet operations across
+// ~70 providers, so one integration covers Cloudflare, Contabo, RFC 2136 and
+// friends. The registry is CONFIG-ONLY by design — provider registration and
+// credentials are operator decisions (env-var references, never values), and
+// nothing about it is reachable through the API.
+// ===========================================================================
+
+/// One `[[dns_providers]]` entry: a named external DNS target. `name` is what
+/// `POST /domains/{id}/mail-records` takes as `provider`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsProviderEntry {
+    /// Registry name referenced by the `provider` field of the mail-records
+    /// endpoint (and unique across entries).
+    pub name: String,
+    /// The provider kind + its credentials, flattened into the entry.
+    #[serde(flatten)]
+    pub kind: DnsProviderKind,
+}
+
+/// The supported provider kinds. Each carries the environment-variable NAMES
+/// of its credentials (the values are read at build time — a secret never
+/// lives in the config file).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DnsProviderKind {
+    /// A Cloudflare zone. The API token needs `Zone · DNS · Edit` for the
+    /// domain's zone.
+    Cloudflare {
+        /// Env var holding the Cloudflare API token.
+        api_token_env: String,
+    },
+    /// A Contabo DNS zone (Cloud VPS/VDS DNS). Four credentials from
+        // the Contabo control panel (api.contabo.com); the adapter handles
+    /// the OAuth2 password grant and token refresh.
+    Contabo {
+        /// Env var holding the Contabo Client ID.
+        client_id_env: String,
+        /// Env var holding the Contabo Client Secret.
+        client_secret_env: String,
+        /// Env var holding the API user (the control-panel email).
+        api_user_env: String,
+        /// Env var holding the API password.
+        api_password_env: String,
+    },
 }
 
 
@@ -1268,6 +1337,16 @@ mod tests {
         assert_eq!(cfg.dkim.keys[1].key_path.as_deref(), Some("/k/other.pem"));
         assert!(cfg.dkim.strict);
         assert_eq!(cfg.dkim.key_dir, "/etc/zonemail/dkim");
+    }
+
+    #[test]
+    fn protocol_debug_defaults_off_and_parses() {
+        // Debug-only switch: off unless explicitly enabled.
+        let cfg: Config = serde_json::from_str("{}").expect("defaults");
+        assert!(!cfg.protocol_debug);
+        let cfg: Config =
+            serde_json::from_str(r#"{ "protocol_debug": true }"#).expect("parse");
+        assert!(cfg.protocol_debug);
     }
 
         #[test]

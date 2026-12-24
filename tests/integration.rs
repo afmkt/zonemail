@@ -357,3 +357,176 @@ async fn create_record_is_idempotent_and_conflicts_on_ttl() {
             .send(&service).await;
     assert_eq!(res.status_code, Some(StatusCode::CONFLICT), "differing ttl is a re-config");
 }
+
+// ----- mail-records bundle endpoint -----
+
+#[tokio::test]
+async fn mail_records_bundle_endpoint() {
+    let service = api_service().await;
+
+    // Provision the demo domain.
+    let res = TestClient::post("http://localhost/domains")
+        .json(&serde_json::json!({"id": "example.com"}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK), "domain created");
+
+    // Manual mode (no provider): the record set comes back, nothing is written.
+    let mut res = TestClient::post("http://localhost/domains/example.com/mail-records")
+        .json(&serde_json::json!({}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK), "manual mode");
+    let body: serde_json::Value = serde_json::from_str(
+        &res.take_string().await.expect("body text"),
+    )
+    .expect("json body");
+    let data = &body["data"];
+    assert_eq!(data["applied"], serde_json::json!(false));
+    assert!(data["provider"].is_null(), "manual mode has no provider");
+    let records = data["records"].as_array().expect("records array");
+    assert!(records.iter().all(|r| r["status"] == "listed"));
+    assert!(records.iter().any(
+        |r| r["record"]["record_type"] == "MX"
+            && r["record"]["value"] == "10 mail.example.com"
+    ));
+    assert!(records.iter().any(|r| r["record"]["name"] == "_dmarc.example.com"));
+    assert_eq!(
+        data["warnings"].as_array().map_or(0, |w| w.len()),
+        2,
+        "no-mail-host-addresses + no-DKIM-key warnings"
+    );
+
+    // Internal mode with a mail host address: applied, four records created
+    // (MX + A + SPF + DMARC; no DKIM key in this harness).
+    let mut res = TestClient::post("http://localhost/domains/example.com/mail-records")
+        .json(&serde_json::json!({
+            "provider": "internal",
+            "mail_host_ips": ["192.0.2.1"]
+        }))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK), "internal apply");
+    let body: serde_json::Value = serde_json::from_str(
+        &res.take_string().await.expect("body text"),
+    )
+    .expect("json body");
+    let data = &body["data"];
+    assert_eq!(data["applied"], serde_json::json!(true));
+    assert_eq!(data["provider"], serde_json::json!("internal"));
+    let created = data["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["status"] == "created")
+        .count();
+    assert_eq!(created, 4, "MX + A + SPF + DMARC created");
+
+    // Re-run without IPs: the bundle shrank to MX+SPF+DMARC, all unchanged.
+    let mut res = TestClient::post("http://localhost/domains/example.com/mail-records")
+        .json(&serde_json::json!({"provider": "internal"}))
+        .send(&service)
+        .await;
+    let body: serde_json::Value = serde_json::from_str(
+        &res.take_string().await.expect("body text"),
+    )
+    .expect("json body");
+    assert!(body["data"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["status"] == "unchanged"));
+
+    // An unregistered provider name is a clear 400 (registry = phase 2).
+    let res = TestClient::post("http://localhost/domains/example.com/mail-records")
+        .json(&serde_json::json!({"provider": "cloudflare"}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
+
+    // An unprovisioned domain is a 404.
+    let res = TestClient::post("http://localhost/domains/nope.example/mail-records")
+        .json(&serde_json::json!({}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::NOT_FOUND));
+}
+
+// ----- mail-records push to a registered DNS provider -----
+
+#[tokio::test]
+async fn mail_records_push_to_registered_provider() {
+    use dns_update::{DnsRecord, DnsUpdater, NamedDnsRecord};
+    use zonemail::dns_providers::DnsProviderRegistry;
+
+    // A registry with dns-update's in-memory provider standing in for a real
+    // one: no network, no credentials, same DnsUpdater enum dispatch.
+    let store: std::sync::Arc<std::sync::Mutex<Vec<NamedDnsRecord>>> = Default::default();
+    let mut state = AppState::connect_in_memory().await.expect("in-memory state");
+    state.dns_providers = DnsProviderRegistry::from_updaters(vec![(
+        "cf-test".to_string(),
+        DnsUpdater::new_in_memory(store.clone()),
+    )]);
+    let router = create_router().hoop(affix_state::inject(state));
+    let service = salvo::Service::new(router);
+
+    let res = TestClient::post("http://localhost/domains")
+        .json(&serde_json::json!({"id": "example.com"}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK), "domain created");
+
+    // Push the bundle to the registered provider.
+    let mut res = TestClient::post("http://localhost/domains/example.com/mail-records")
+        .json(&serde_json::json!({
+            "provider": "cf-test",
+            "mail_host_ips": ["192.0.2.1"]
+        }))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK), "provider push");
+    let body: serde_json::Value =
+        serde_json::from_str(&res.take_string().await.expect("body text")).expect("json");
+    let data = &body["data"];
+    assert_eq!(data["provider"], serde_json::json!("cf-test"));
+    assert_eq!(data["applied"], serde_json::json!(true));
+    // InMemory cannot list ⇒ the documented additive fallback ("added"),
+    // one warning about it.
+    let records = data["records"].as_array().expect("records");
+    let added = records
+        .iter()
+        .filter(|r| r["status"] == "added")
+        .count();
+    assert_eq!(added, 4, "MX + A + SPF + DMARC added");
+    assert!(data["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap().contains("cannot list records")));
+    // The store received FQDN-normalized records (trailing dot via IntoFqdn).
+    // Scoped so the MutexGuard is provably gone before the next await.
+    {
+        let stored = store.lock().unwrap();
+        assert!(stored
+            .iter()
+            .any(|r| r.name == "example.com." && matches!(r.record, DnsRecord::MX(_))));
+        assert!(stored
+            .iter()
+            .any(|r| r.name == "_dmarc.example.com." && matches!(r.record, DnsRecord::TXT(_))));
+    }
+
+    // An unregistered provider name is still a clear 400, now listing what
+    // IS registered.
+    let res = TestClient::post("http://localhost/domains/example.com/mail-records")
+        .json(&serde_json::json!({"provider": "nope"}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
+
+    // "internal" keeps working alongside the provider target.
+    let res = TestClient::post("http://localhost/domains/example.com/mail-records")
+        .json(&serde_json::json!({"provider": "internal"}))
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK), "internal still applies");
+}

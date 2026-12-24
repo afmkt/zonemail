@@ -32,6 +32,10 @@ pub struct AppState {
     /// no keys configured: mail flows unsigned, exactly as before the feature
     /// existed. Backs `GET /dkim/{domain}/public-key` and `GET /metrics`.
     pub dkim: Option<std::sync::Arc<crate::dkim::DkimSigner>>,
+    /// Registry of external DNS providers ([[crate::dns_providers]]) the
+    /// mail-records endpoint can push bundles to. Empty when nothing is
+    /// configured — only `provider = "internal"` is available.
+    pub dns_providers: std::sync::Arc<crate::dns_providers::DnsProviderRegistry>,
     /// DNS query counters backing `GET /metrics`.
     pub dns_metrics: std::sync::Arc<crate::dns::DnsMetrics>,
     /// Whether the API serves RFC 8484 DoH at `/dns-query` (`[dns_tls]`).
@@ -57,6 +61,7 @@ impl AppState {
             dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
             doh_enabled: config.dns_tls.doh_enabled,
             dkim: dkim_signer.clone(),
+            dns_providers: crate::dns_providers::DnsProviderRegistry::build(&config.dns_providers),
         };
 
         // 3. Seed data from config (idempotent: safe to restart with the same
@@ -85,7 +90,10 @@ impl AppState {
         publish: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         for key in signer.keys() {
-            let name = key.record_name();
+            // The record name is the full FQDN `<selector>._domainkey.<domain>`
+            // — owner matching is exact-string, so a relative label would
+            // never be answered (and /records would reject it).
+            let name = format!("{}.{}", key.record_name(), key.domain);
             let value = key.txt_record();
             let serves_zone = Zone::get_by_id(db, &key.domain).await.is_ok();
             if !serves_zone {
@@ -156,6 +164,7 @@ impl AppState {
             dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
             doh_enabled: false,
             dkim: None,
+            dns_providers: std::sync::Arc::new(crate::dns_providers::DnsProviderRegistry::default()),
         })
     }
 
@@ -171,6 +180,7 @@ impl AppState {
             dns_metrics: std::sync::Arc::new(crate::dns::DnsMetrics::default()),
             doh_enabled: false,
             dkim: None,
+            dns_providers: std::sync::Arc::new(crate::dns_providers::DnsProviderRegistry::default()),
         })
     }
     /// Seed config-declared rows into the database, honoring the
@@ -747,11 +757,12 @@ mod tests {
         let key = signer.lookup("example.com").unwrap();
 
         let domain = "example.com".to_string();
+        let dkim_name = format!("{}.{}", key.record_name(), key.domain);
         let dkim_txt = |rows: Vec<Record>| {
             rows.into_iter()
                 .filter(|r| {
                     r.record_type == crate::db::RecordType::TXT
-                        && crate::db::record_owner_name(r) == key.record_name()
+                        && crate::db::record_owner_name(r) == dkim_name
                 })
                 .collect::<Vec<_>>()
         };

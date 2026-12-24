@@ -70,7 +70,14 @@ toasty-driver-turso = "0.10"
 toasty-driver-postgresql = "0.10"
 turso = "0.7"
 tracing = "0.1"
-tracing-subscriber = "0.3"
+# env-filter: the proper `RUST_LOG` mechanism the `protocol_debug` overlay
+# composes with (the bare `fmt::init()` fallback parsed RUST_LOG too, but
+# only as flat Targets — EnvFilter gives directive precedence).
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Direct dep so `init_tracing` installs the log-facade bridge itself — the
+# bare `fmt::init()` did this implicitly via the default `tracing-log`
+# feature, and crates logging through `log` must keep flowing.
+tracing-log = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rust-embed = "8"
@@ -131,6 +138,16 @@ rand = "0.8"
 # prefix for PKCS#1 v1.5 signatures.
 sha2 = { version = "0.10", features = ["oid"] }
 
+# Async trait for the `RrsetOps` provider seam (dns_providers). Already in
+# the graph via smtpd/salvo — unified, no new compilation.
+async-trait = "0.1"
+
+# DNS provider engine for `POST /domains/{id}/mail-records` (phase 2):
+# one dependency covering Cloudflare, Contabo, RFC 2136/TSIG and ~70 more
+# behind idempotent RRSet operations. Stalwart Labs (the mail-server project)
+# maintains it; Apache-2.0 OR MIT.
+dns-update = "0.6"
+
 # Async HTTP client used only when key material is sourced *dynamically* from an
 # auth server (e.g. Janux) — `auth.keys.kind = "jwks_remote"`/`"issuer"` — to
 # fetch a rotating JWKS / OIDC discovery. rustls to match the service's TLS
@@ -145,6 +162,10 @@ default = []
 test-support = []
 
 [dev-dependencies]
+# dns-update's in-memory test provider (`new_in_memory`) exercises the
+# provider push path in CI without network or credentials; the feature is
+# test-only (a plain `[dependencies]` entry keeps it out of production builds).
+dns-update = { version = "0.6", features = ["test_provider"] }
 # Re-depend on the crate itself with `test-support` so the integration tests
 # can reach `ServiceManager::for_test` (a `#[cfg(test)]`-gated item inside the
 # library is otherwise invisible to a separate test crate).

@@ -408,7 +408,12 @@ impl AuthService {
 
         let data = jsonwebtoken::decode::<JsonValue>(token, &key, &validation)?;
         for cond in &self.conditions {
-            if !condition_satisfied(cond, &data.claims) {
+            let satisfied = condition_satisfied(cond, &data.claims);
+            // Condition-level trace (surfaced by `protocol_debug`): a typo'd
+            // claim path manifests as every token failing here — this makes
+            // it visible in one line.
+            tracing::trace!(claim = %cond.claim, satisfied, "auth condition evaluated");
+            if !satisfied {
                 return Err(AuthError::ConditionFailed {
                     claim: cond.claim.clone(),
                 });

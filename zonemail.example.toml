@@ -32,6 +32,17 @@ api = 8081
 # daemon drives it independently.
 mode = "full"
 
+# Curated protocol-level debug logging. When true, the tracing filter gains
+# targeted directives for the wire-adjacent boundaries zonemail owns: DNS
+# query/response pairs, inbound SMTP sessions + envelopes (MAIL FROM / RCPT TO
+# / sizes — never message bodies), outbound delivery attempts, auth condition
+# evaluations, provider RRSet operations, and hickory server/resolver events.
+# `RUST_LOG` remains the base mechanism and still composes (this overlays it).
+# Envelope metadata and peer addresses DO land in the log — a troubleshooting
+# switch for debug sessions, not a production posture.
+# Env override: ZONEMAIL__PROTOCOL_DEBUG=true
+protocol_debug = false
+
 # Data source — the backend is chosen from the URL scheme:
 #   "turso:zonemail.db"                        — local Turso/libSQL file (default)
 #   "turso:/var/lib/zonemail.db"               — local file at an absolute path
@@ -348,6 +359,38 @@ mailboxes = []
 #   #   key_path = "/etc/zonemail/dkim/example.com.pem"  # optional; defaults to
 #   #                                                    # key_dir/<domain>.pem
 #   #   selector = "2026"          # optional per-domain override
+
+# ===========================================================================
+# External DNS providers ([[dns_providers]]).
+#
+# `POST /domains/{id}/mail-records` also takes `provider = "<name>"` and
+# pushes the mail bundle (MX / SPF / DKIM / DMARC / mail-host A) to that
+# provider's zone via dns-update (Stalwart Labs) — alongside
+# `provider = "internal"` (zonemail's own DNS, the default target).
+#
+# The registry is CONFIG-ONLY: name + kind + env-var NAMES for credentials
+# (values never live in this file). A misconfigured entry (unset env var,
+# unknown kind) WARNs at boot and is skipped — it never blocks startup.
+#
+# Conflict policy follows the internal path wherever the provider can list
+# records: identical → untouched, missing → created, differing → reported
+# (conflict) unless `force: true` (replaces the first differing value, keeps
+# the rest). A provider that cannot list falls back to additive writes
+# (`force` then replaces the RRSet wholesale) with a warning — add never
+# overwrites.
+#
+# [[dns_providers]]
+#   name = "cloudflare-main"           # referenced as provider: "cloudflare-main"
+#   kind = "cloudflare"                # cloudflare | contabo
+#   api_token_env = "CLOUDFLARE_API_TOKEN"  # token needs Zone · DNS · Edit
+#
+# [[dns_providers]]
+#   name = "contabo-dns"
+#   kind = "contabo"                   # OAuth2 password grant; four credentials
+#   client_id_env = "CONTABO_CLIENT_ID"
+#   client_secret_env = "CONTABO_CLIENT_SECRET"
+#   api_user_env = "CONTABO_API_USER"        # control-panel email
+#   api_password_env = "CONTABO_API_PASSWORD"
 
 # ===========================================================================
 # DNS server posture ([dns_server]). Defaults: AXFR loopback-only, 256

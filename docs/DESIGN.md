@@ -152,11 +152,20 @@ SMTP also live in-process as controllable listeners.
 ## 3. Core Workflows
 
 1. **Provisioning Flow**:
-    * Client sends an HTTP request — `POST /domains`, `POST /mailboxes`, or
-        `POST /records` — to create the resource.
-    * The API handler validates the request, enforces unique-name guards, and
-        stores it via `toasty`; the response is the created/patched resource in
-        the uniform success envelope.
+     * Client sends an HTTP request — `POST /domains`, `POST /mailboxes`, or
+         `POST /records` — to create the resource.
+     * The API handler validates the request, enforces unique-name guards, and
+         stores it via `toasty`; the response is the created/patched resource in
+         the uniform success envelope.
+     * `POST /domains/{id}/mail-records` (`crate::mail_records`) is the
+       onboarding shortcut: it derives the standard mail set (MX, mail-host
+       A/AAAA, SPF, the DKIM TXT of the loaded key, DMARC), returns it when no
+       `provider` is given (manual provisioning), applies it to the domain's
+       own zone with `provider = "internal"`, or pushes it to a registered
+       `[[dns_providers]]` target (Cloudflare/Contabo via `dns-update`,
+       `crate::dns_providers`) — idempotent and conflict-safe everywhere
+       (differing records are reported; `force` replaces; nothing is ever
+       deleted; providers that cannot list degrade to additive writes).
 2. **Inbound Mail Flow**:
     * An external mail server connects to the `smtp` service (optionally over
         STARTTLS / SMTPS).
